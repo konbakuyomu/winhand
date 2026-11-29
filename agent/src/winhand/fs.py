@@ -468,7 +468,9 @@ def fs_outline(path: str, max_chars: int = READ_MAX_CHARS, encoding: str | None 
         cost = sum(width(r) + 4 for r in rendered)
     notes = [note] if note else []
     if dropped:
-        notes.append(f"{dropped} deeper entries left out to fit max_chars (raise it to see them)")
+        notes.append(
+            f"{dropped} deeper entries left out to fit max_chars; read a section with ranges to see what is in it"
+        )
     if cost > room:
         kept, used = [], 0
         for r in rendered:

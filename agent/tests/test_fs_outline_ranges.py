@@ -353,7 +353,10 @@ def test_outline_leaves_out_the_deepest_levels_first(tmp_path):
     out = fs.fs_outline(str(path), max_chars=1500)
 
     assert all(entry.split(" ", 1)[1].startswith("# ") for entry in out["outline"])
-    assert "400 deeper entries left out" in out["note"]
+    assert (
+        out["note"]
+        == "400 deeper entries left out to fit max_chars; read a section with ranges to see what is in it"
+    )
     assert out["outline"][0] == "1-11 # 章 1"
 
 

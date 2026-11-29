@@ -267,15 +267,16 @@ def desktop_by_day(tools: list[dict]) -> None:
     print("  windows named:", ", ".join(f"{w} {n}" for w, n in windows.most_common(8) if w))
 
 
-HEADING_SEARCH = re.compile(r"\^\s*#|\^#|\^\(def\||'\^def |\"\^def |\^class |\^\\s\*\(def")
+# Markdown heading searches (^#+ , ^## , ^#{1,3} ...; not C's ^#include) and Python def/class ones
+HEADING_SEARCH = re.compile(r"\^(?:\\s\*)?#(?:[#+{ ]|\\s)|\^\(?(?:\\s\*)?\(?(?:async\s+)?(?:def|class)\b")
 
 
 def file_tools(tools: list[dict]) -> None:
     """Issue 011's baseline (codestable/issues/011-o-文件工具多段读提纲与一次报全.md): outlines and
     ranges should replace heading searches and paging, and one answer per multi-edit miss should
-    cut repeated misses. 11-02..11-29: about 50 outline-like searches a day, 595 same-file
-    adjacent reads, 16 of 175 misses followed by another miss on the same file within 10 min.
-    No session ids in the log: adjacent calls of different sessions count together."""
+    cut repeated misses. Baseline, 11-02..11-29 (25 days): 1401 outline-like searches (56.0 a
+    day), 597 same-file read groups, 16 of 175 misses followed by another miss on the same file
+    within 10 min. No session ids in the log: adjacent calls of different sessions count together."""
     days = max(1, len({r["_day"] for r in tools}))
     reads = [r for r in tools if r["title"] == "fs_read"]
     searches = [r for r in tools if r["title"] == "fs_search"]
