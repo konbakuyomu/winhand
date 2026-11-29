@@ -18,9 +18,12 @@ import platform
 import random
 import secrets
 import socket
+import subprocess
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
@@ -51,6 +54,99 @@ def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def _resolve_ssh_exe() -> str:
+    if sys.platform == "win32":
+        win_ssh = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "ssh.exe"
+        if win_ssh.is_file():
+            return str(win_ssh)
+    return "ssh"
+
+
+@contextlib.asynccontextmanager
+async def _open_relay_socket(url: str, proxy: str | None, **ws_kwargs):
+    """Connect to `url` directly, over an HTTP/SOCKS `proxy`, or through an `ssh://alias` local forward."""
+    spec = (proxy or "").strip()
+    if not spec:
+        async with connect(url, **ws_kwargs) as ws:
+            yield ws
+        return
+
+    parts = urlsplit(spec)
+    scheme = parts.scheme.lower()
+    if scheme != "ssh":
+        async with connect(url, proxy=spec, **ws_kwargs) as ws:
+            yield ws
+        return
+
+    if not parts.hostname or parts.hostname.startswith("-"):
+        raise InvalidURI(spec, "invalid ssh tunnel target")
+    target = f"{parts.username}@{parts.hostname}" if parts.username else parts.hostname
+    relay_parts = urlsplit(url)
+    remote_port = parts.port or relay_parts.port or (443 if relay_parts.scheme == "wss" else 80)
+    local_port = _free_port()
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    proc = await asyncio.create_subprocess_exec(
+        _resolve_ssh_exe(),
+        "-N",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ConnectTimeout=15",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-L",
+        f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
+        target,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+        creationflags=flags,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while True:
+            if proc.returncode is not None:
+                err_bytes = await proc.stderr.read() if proc.stderr else b""
+                detail = err_bytes.decode("utf-8", "replace").strip().splitlines()
+                msg = detail[-1] if detail else f"exit code {proc.returncode}"
+                raise OSError(f"SSH 跳板 {target} 启动失败：{msg}")
+            try:
+                probe_reader, probe_writer = await asyncio.wait_for(
+                    asyncio.open_connection("127.0.0.1", local_port), timeout=0.5
+                )
+            except (ConnectionRefusedError, TimeoutError, OSError):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"等待 SSH 跳板 {target} 监听超时") from None
+                await asyncio.sleep(0.1)
+            else:
+                probe_writer.close()
+                with contextlib.suppress(Exception):
+                    await probe_writer.wait_closed()
+                break
+
+        ws_local = {k: v for k, v in ws_kwargs.items() if k != "happy_eyeballs_delay"}
+        async with connect(url, host="127.0.0.1", port=local_port, proxy=None, **ws_local) as ws:
+            yield ws
+    finally:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), 3.0)
+            except TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
 
 
 class Calls:
@@ -480,7 +576,13 @@ def single_instance(lock_path: Path):
 
 
 async def run_forever(
-    url: str, token: str, *, mcp=None, services=None, stop: asyncio.Event | None = None
+    url: str,
+    token: str,
+    *,
+    proxy: str | None = None,
+    mcp=None,
+    services=None,
+    stop: asyncio.Event | None = None,
 ) -> None:
     """Keep a tunnel to the relay up until `stop` is set (or forever)."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -488,7 +590,7 @@ async def run_forever(
 
     with single_instance(home() / "connect.lock"):
         try:
-            await run_tunnel(url, token, mcp=mcp, services=services, stop=stop)
+            await run_tunnel(url, token, proxy=proxy, mcp=mcp, services=services, stop=stop)
         except Replaced as exc:
             log.error("%s", exc)
             raise SystemExit(3) from None
@@ -498,6 +600,7 @@ async def run_tunnel(
     url: str,
     token: str,
     *,
+    proxy: str | None = None,
     mcp=None,
     services=None,
     stop: asyncio.Event | None = None,
@@ -556,8 +659,9 @@ async def run_tunnel(
                 reason = None
                 connected_at = None
                 try:
-                    async with connect(
+                    async with _open_relay_socket(
                         url,
+                        proxy,
                         additional_headers={"Authorization": f"Bearer {token}"},
                         max_size=None,
                         ping_interval=None,

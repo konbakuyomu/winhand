@@ -54,7 +54,8 @@ def main(argv: list[str] | None = None) -> int:
     conn = sub.add_parser("connect", help="connect to the relay (remote access from claude.ai)")
     conn.add_argument("--url", help="relay agent URL, e.g. wss://mcp.example.com/agent")
     conn.add_argument("--token", help="device token issued by the relay")
-    conn.add_argument("--save", action="store_true", help="store --url/--token in config.toml")
+    conn.add_argument("--proxy", help="optional http(s)/socks5 proxy or ssh://host-alias")
+    conn.add_argument("--save", action="store_true", help="store --url/--token/--proxy in config.toml")
     login = sub.add_parser(
         "login", help="store the relay address and device token in config.toml, without connecting"
     )
@@ -65,6 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     login.add_argument(
         "--token-stdin", action="store_true", help="read the device token from the first line of stdin"
     )
+    login.add_argument("--proxy", help="optional http(s)/socks5 proxy or ssh://host-alias")
     mcp = sub.add_parser("mcp", help="local MCP servers offered through the relay at /mcp/<name>")
     mcp.add_argument("action", choices=["list", "import", "test"])
     mcp.add_argument("names", nargs="*", help="import: which ones (default all); test: which to test")
@@ -124,6 +126,11 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"--url must be the relay's agent URL (wss://...), not {url!r}")
         cfg = config.load()
         cfg.relay_url, cfg.device_token = url, token
+        if args.proxy is not None:
+            try:
+                cfg.relay_proxy = config.valid_relay_proxy(args.proxy)
+            except ValueError as exc:
+                parser.error(str(exc))
         print(f"saved to {config.save(cfg)}")  # never the token
         return 0
     if cmd == "connect":
@@ -133,17 +140,27 @@ def main(argv: list[str] | None = None) -> int:
         cfg = config.load()
         url = args.url or cfg.relay_url
         token = args.token or cfg.device_token
+        try:
+            proxy = (
+                config.valid_relay_proxy(args.proxy)
+                if args.proxy is not None
+                else config.valid_relay_proxy(cfg.relay_proxy)
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
         if not url or not token:
             parser.error("need --url and --token (or [relay] url/device_token in config.toml)")
         if args.save:
             cfg.relay_url, cfg.device_token = url, token
+            if args.proxy is not None:
+                cfg.relay_proxy = proxy
             print(f"saved to {config.save(cfg)}")
         from .relay_client import AlreadyRunning
 
         try:
             from .mcp_bridge import Services
 
-            asyncio.run(run_forever(url, token, services=Services(cfg.servers)))
+            asyncio.run(run_forever(url, token, proxy=proxy, services=Services(cfg.servers)))
         except AlreadyRunning as exc:
             print(f"winhand: {exc}", file=sys.stderr)
             return 2
