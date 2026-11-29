@@ -175,6 +175,7 @@ def main() -> None:
     job_follow_up(tools)
     context_by_folder(tools)
     desktop_by_day(tools)
+    file_tools(tools)
 
 
 def _utc(t: float) -> str:
@@ -264,6 +265,55 @@ def desktop_by_day(tools: list[dict]) -> None:
     for day in sorted({d for d, _ in days}):
         print(f"  {day[5:]}: " + ", ".join(f"{t} {days[(day, t)]}" for t in names if days[(day, t)]))
     print("  windows named:", ", ".join(f"{w} {n}" for w, n in windows.most_common(8) if w))
+
+
+# Markdown heading searches (^#+ , ^## , ^#{1,3} ...; not C's ^#include) and Python def/class ones
+HEADING_SEARCH = re.compile(r"\^(?:\\s\*)?#(?:[#+{ ]|\\s)|\^\(?(?:\\s\*)?\(?(?:async\s+)?(?:def|class)\b")
+
+
+def file_tools(tools: list[dict]) -> None:
+    """Issue 011's baseline (codestable/issues/011-o-文件工具多段读提纲与一次报全.md): outlines and
+    ranges should replace heading searches and paging, and one answer per multi-edit miss should
+    cut repeated misses. Baseline, 11-02..11-29 (25 days): 1401 outline-like searches (56.0 a
+    day), 597 same-file read groups, 16 of 175 misses followed by another miss on the same file
+    within 10 min. No session ids in the log: adjacent calls of different sessions count together."""
+    days = max(1, len({r["_day"] for r in tools}))
+    reads = [r for r in tools if r["title"] == "fs_read"]
+    searches = [r for r in tools if r["title"] == "fs_search"]
+    runs = [r for r in tools if r["title"] == "run"]
+    if not (reads or searches):
+        return
+    outline_like = sum(1 for r in searches if HEADING_SEARCH.search(str((r.get("args") or {}).get("pattern", ""))))
+    outline_like += sum(1 for r in runs if HEADING_SEARCH.search(args_text(r)))
+    outlines = sum(1 for r in reads if (r.get("args") or {}).get("outline"))
+    ranged = sum(1 for r in reads if (r.get("args") or {}).get("ranges"))
+    adjacent = 0
+    by_path: dict[str, list[dict]] = collections.defaultdict(list)
+    for r in reads:
+        a = r.get("args") or {}
+        if a.get("path") and not a.get("ranges") and not a.get("outline"):
+            by_path[str(a["path"]).lower()].append(r)
+    for rs in by_path.values():
+        for group in bursts(rs, 1.5):
+            if len({(g.get("args") or {}).get("offset") for g in group}) >= 2:
+                adjacent += 1
+    edits = [r for r in tools if r["title"] == "fs_edit"]
+    misses = [r for r in edits if r["status"] != "ok"]
+
+    def paths(r: dict) -> set[str]:
+        a = r.get("args") or {}
+        found = [a.get("path")] + [f.get("path") for f in a.get("files") or [] if isinstance(f, dict)]
+        return {str(p).lower() for p in found if p}
+
+    again = 0
+    for i, r in enumerate(misses):
+        if any(q["t"] - r["t"] <= 600 and paths(q) & paths(r) for q in misses[i + 1 : i + 30]):
+            again += 1
+    print(f"\n## File tools (issue 011): outline-like searches {outline_like} ({outline_like / days:.1f}/day),"
+          f" fs_read outline {outlines}, ranges {ranged}")
+    print(f"  same-file fs_read groups within 1.5 s at different offsets: {adjacent}")
+    print(f"  fs_edit misses {len(misses)} of {len(edits)}; followed within 10 min by another miss on the"
+          f" same file: {again}")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ CRLF files CRLF and copes with long, spaced and CJK paths on Windows."""
 
 from __future__ import annotations
 
+import ast
 import difflib
 import fnmatch
 import hashlib
@@ -198,6 +199,35 @@ def write_text_like(path: str, text: str, encoding: str) -> tuple[str, str | Non
 # ------------------------------------------------------------------ reading and editing
 
 
+def _numbered(
+    lines: list[str], start: int, digits: int, room: int | None, at_least_one: bool
+) -> tuple[list[str], int]:
+    """`lines` numbered from `start` (`  12\\ttext`), very long ones cut, as many as fit in `room`
+    characters (None: all). Returns the entries and the characters they take."""
+    body: list[str] = []
+    used = 0
+    for i, line in enumerate(lines, start):
+        if len(line) > MAX_LINE:
+            line = line[:MAX_LINE] + f"…[{len(line) - MAX_LINE} chars truncated]"
+        entry = f"{i:>{digits}}\t{line}"
+        size = width(entry) + 1
+        if (body or not at_least_one) and room is not None and used + size > room:
+            break
+        body.append(entry)
+        used += size
+    return body, used
+
+
+def _read_facts(path: str, text: str, encoding: str, data: bytes, total: int) -> dict:
+    return {
+        "path": path,
+        "encoding": encoding,
+        "total_lines": total,
+        "newline": "crlf" if "\r\n" in text else "lf",
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+
+
 def fs_read(
     path: str,
     offset: int = 1,
@@ -217,29 +247,244 @@ def fs_read(
         count = max(1, limit)
     chosen = lines[start - 1 : start - 1 + count]
     digits = len(str(start + len(chosen)))
-    body: list[str] = []
-    used = 0
-    for i, line in enumerate(chosen, start):
-        if len(line) > MAX_LINE:
-            line = line[:MAX_LINE] + f"…[{len(line) - MAX_LINE} chars truncated]"
-        entry = f"{i:>{digits}}\t{line}"
-        size = width(entry) + 1
-        if body and max_chars and used + size > max_chars:
-            break
-        body.append(entry)
-        used += size
-    out = {
-        "path": path,
-        "encoding": encoding,
-        "total_lines": total,
-        "newline": "crlf" if "\r\n" in text else "lf",
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "content": "\n".join(body),
-    }
+    body, _ = _numbered(chosen, start, digits, max_chars or None, at_least_one=True)
+    out = _read_facts(path, text, encoding, data, total)
+    out["content"] = "\n".join(body)
     end = start - 1 + len(body)
     if end < total:
         why = f" (stopped at max_chars={max_chars})" if len(body) < len(chosen) else ""
         out["more"] = f"lines {end + 1}-{total} not shown{why}: fs_read(path, offset={end + 1})"
+    return out
+
+
+RANGES_MAX = 20
+RANGE_GAP = "--"  # between two ranges, as fs_search and ripgrep separate context groups
+
+
+def _merged_ranges(ranges: list) -> list[tuple[int, int]]:
+    """[[start, end], ...] checked, sorted, and overlapping or touching ranges joined."""
+    if not ranges:
+        raise FsError("ranges is empty: give [[start, end], ...]")
+    if len(ranges) > RANGES_MAX:
+        raise FsError(f"at most {RANGES_MAX} ranges in one read, got {len(ranges)}")
+    spans = []
+    for n, r in enumerate(ranges, 1):
+        if (
+            not isinstance(r, (list, tuple))
+            or len(r) != 2
+            or not all(isinstance(x, int) and not isinstance(x, bool) for x in r)
+        ):
+            raise FsError(f"range {n} must be [start, end] with two whole numbers, got {r!r}")
+        start, end = r
+        if start < 1 or end < start:
+            raise FsError(f"range {n} [{start}, {end}]: lines count from 1 and end must not be before start")
+        spans.append((start, end))
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def fs_read_ranges(
+    path: str, ranges: list, max_chars: int = READ_MAX_CHARS, encoding: str | None = None
+) -> dict:
+    """Several line ranges of one text file from one read: numbered as in the file, `--` between
+    ranges, one sha256, max_chars shared. Ranges are 1-based with the end included; overlapping
+    ones are joined, ends past the file are cut, starts past it are listed in `note`."""
+    spans = _merged_ranges(ranges)
+    text, encoding, data = _read_text_bytes(path, encoding)
+    lines = text.splitlines()
+    total = len(lines)
+    past = [[s, e] for s, e in spans if s > total]
+    spans = [(s, min(e, total)) for s, e in spans if s <= total]
+    digits = len(str(spans[-1][1])) if spans else 1
+    room = max_chars or None
+    body: list[str] = []
+    shown: list[list[int]] = []
+    left: list[list[int]] = []
+    used = 0
+    for start, end in spans:
+        if left:
+            left.append([start, end])
+            continue
+        gap = len(RANGE_GAP) + 1 if body else 0
+        part, size = _numbered(
+            lines[start - 1 : end],
+            start,
+            digits,
+            None if room is None else max(0, room - used - gap),
+            at_least_one=not body,
+        )
+        if part:
+            if body:
+                body.append(RANGE_GAP)
+            body.extend(part)
+            used += size + gap
+            shown.append([start, start + len(part) - 1])
+        if start + len(part) - 1 < end:
+            left.append([start + len(part), end])
+    out = _read_facts(path, text, encoding, data, total)
+    out["content"] = "\n".join(body)
+    out["ranges"] = shown
+    if left:
+        out["more"] = f"stopped at max_chars={max_chars}; not shown yet: fs_read(path, ranges={left})"
+    if past:
+        out["note"] = f"{'range' if len(past) == 1 else 'ranges'} {past} start past the end ({total} lines)"
+    return out
+
+
+# ------------------------------------------------------------------ outlines
+
+OUTLINE_MARKDOWN = (".md", ".markdown")
+OUTLINE_PYTHON = (".py", ".pyw")
+OUTLINE_TITLE_MAX = 120
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_ATX = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
+_PY_DEF = re.compile(r"^([ \t]*)(async[ \t]+def|def|class)[ \t]+([A-Za-z_]\w*)")
+
+
+def _markdown_outline(lines: list[str]) -> list[tuple[int, int | None, int, str]]:
+    """ATX headings (# to ######) as (start, end, depth, label); a section ends before the next
+    heading of the same or a higher level. Fenced code (``` and ~~~) and a leading YAML front
+    matter are skipped: their # lines are comments, not headings."""
+    found: list[tuple[int, int, str]] = []
+    i = 0
+    if lines and lines[0].strip() == "---":
+        for j in range(1, len(lines)):
+            if lines[j].strip() in ("---", "..."):
+                i = j + 1
+                break
+    fence: str | None = None
+    for n in range(i, len(lines)):
+        line = lines[n]
+        m = _FENCE.match(line)
+        if fence:
+            if (
+                m
+                and m.group(1)[0] == fence[0]
+                and len(m.group(1)) >= len(fence)
+                and not line[m.end() :].strip()
+            ):
+                fence = None
+            continue
+        if m:
+            fence = m.group(1)
+            continue
+        h = _ATX.match(line)
+        if not h:
+            continue
+        title = re.sub(r"(?:^|[ \t]+)#+$", "", h.group(2) or "").strip()
+        if title:
+            found.append((n + 1, len(h.group(1)), title[:OUTLINE_TITLE_MAX]))
+    out = []
+    for k, (start, level, title) in enumerate(found):
+        end = len(lines)
+        for later, later_level, _ in found[k + 1 :]:
+            if later_level <= level:
+                end = later - 1
+                break
+        out.append((start, end, level - 1, f"{'#' * level} {title}"))
+    return out
+
+
+def _python_outline(text: str) -> tuple[list[tuple[int, int | None, int, str]], str | None]:
+    """Top-level classes and functions and the methods (and classes) inside classes, as (start,
+    end, depth, label); a definition starts at its first decorator. A file Python cannot parse
+    falls back to matching def/class lines, without ends."""
+
+    def label(node) -> str:
+        kind = {"ClassDef": "class", "FunctionDef": "def", "AsyncFunctionDef": "async def"}[
+            type(node).__name__
+        ]
+        return f"{kind} {node.name}"
+
+    def start(node) -> int:
+        return min([node.lineno, *(d.lineno for d in node.decorator_list)])
+
+    defs = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+    try:
+        tree = ast.parse(text.lstrip("﻿"))
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+        out = []
+        for n, line in enumerate(text.splitlines(), 1):
+            m = _PY_DEF.match(line)
+            if m:
+                out.append((n, None, 1 if m.group(1) else 0, f"{' '.join(m.group(2).split())} {m.group(3)}"))
+        where = f" at line {exc.lineno}" if isinstance(exc, SyntaxError) and exc.lineno else ""
+        return (
+            out,
+            f"Python could not parse the file{where} ({type(exc).__name__}); def/class lines only, without ends",
+        )
+    out = []
+    for node in tree.body:
+        if not isinstance(node, defs):
+            continue
+        out.append((start(node), node.end_lineno, 0, label(node)))
+        if isinstance(node, ast.ClassDef):
+            out.extend(
+                (start(sub), sub.end_lineno, 1, label(sub)) for sub in node.body if isinstance(sub, defs)
+            )
+    return out, None
+
+
+def fs_outline(path: str, max_chars: int = READ_MAX_CHARS, encoding: str | None = None) -> dict:
+    """The file's outline instead of its lines: `12-40 ## Setup` for Markdown headings,
+    `88-140 class Foo` and `95-120   def bar` for Python. Read a part with fs_read(path,
+    ranges=[[12, 40]]). Past max_chars the deepest levels are left out first."""
+    text, encoding, data = _read_text_bytes(path, encoding)
+    lines = text.splitlines()
+    out = _read_facts(path, text, encoding, data, len(lines))
+    ext = os.path.splitext(path)[1].lower()
+    note = None
+    if ext in OUTLINE_MARKDOWN:
+        entries = _markdown_outline(lines)
+    elif ext in OUTLINE_PYTHON:
+        entries, note = _python_outline(text)
+    else:
+        out["outline"] = []
+        out["note"] = (
+            "outline knows Markdown (.md) and Python (.py); for other files search for the "
+            "definitions with fs_search, then read them with ranges"
+        )
+        return out
+
+    def render(e: tuple[int, int | None, int, str]) -> str:
+        start, end, depth, label = e
+        indent = "  " * depth if ext in OUTLINE_PYTHON else ""  # Markdown shows its level in the #s
+        return f"{start}-{end} {indent}{label}" if end is not None else f"{start} {indent}{label}"
+
+    room = (max_chars or OUTPUT_BUDGET) - 400  # the other fields and the notes
+    rendered = [render(e) for e in entries]
+    cost = sum(width(r) + 4 for r in rendered)  # quotes, comma and space in the JSON list
+    dropped = 0
+    while cost > room and entries and max(e[2] for e in entries) > 0:
+        deepest = max(e[2] for e in entries)
+        keep = [(e, r) for e, r in zip(entries, rendered, strict=True) if e[2] < deepest]
+        dropped += len(entries) - len(keep)
+        entries, rendered = [e for e, _ in keep], [r for _, r in keep]
+        cost = sum(width(r) + 4 for r in rendered)
+    notes = [note] if note else []
+    if dropped:
+        notes.append(
+            f"{dropped} deeper entries left out to fit max_chars; read a section with ranges to see what is in it"
+        )
+    if cost > room:
+        kept, used = [], 0
+        for r in rendered:
+            if used + width(r) + 4 > room:
+                break
+            kept.append(r)
+            used += width(r) + 4
+        notes.append(
+            f"the first {len(kept)} of {len(rendered)} entries; read on with ranges from line {entries[len(kept)][0]}"
+        )
+        rendered = kept
+    out["outline"] = rendered
+    if notes:
+        out["note"] = "; ".join(notes)
     return out
 
 
@@ -338,7 +583,26 @@ def _closest(text: str, old: str) -> str:
     )
 
 
-def _apply_edit(text: str, path: str, old: str, new: str, replace_all: bool, label: str) -> tuple[str, dict]:
+AMBIGUOUS_LINES = 10  # line numbers listed when old text occurs more than once
+
+
+def _lines_of(haystack: str, needle: str, limit: int = AMBIGUOUS_LINES) -> list[int]:
+    """The line numbers where the first `limit` non-overlapping copies of `needle` start."""
+    lines, pos = [], 0
+    while len(lines) < limit:
+        at = haystack.find(needle, pos)
+        if at < 0:
+            break
+        lines.append(haystack.count("\n", 0, at) + 1)
+        pos = at + max(1, len(needle))
+    return lines
+
+
+def _apply_edit(
+    text: str, path: str, old: str, new: str, replace_all: bool, label: str, closest: bool = True
+) -> tuple[str, dict]:
+    """One edit applied to `text`. A miss raises FsError with hints; closest=False leaves out the
+    (slow, long) closest-text search, for the later misses of a multi-edit call."""
     if old == new:
         raise FsError(f"{label}old and new are identical")
     if not old:
@@ -360,11 +624,16 @@ def _apply_edit(text: str, path: str, old: str, new: str, replace_all: bool, lab
             hint = f" (its first line appears near line {line_no}; check whitespace/indentation)"
         if '\\"' in old and '\\"' not in text:
             hint += '. old has \\" (a backslash before a quote) and the file has none: the quotes were escaped twice'
-        raise FsError(f"{label}old text not found in {path}{hint}{_closest(text, old)}")
+        raise FsError(f"{label}old text not found in {path}{hint}{_closest(text, old) if closest else ''}")
     if count > 1 and not replace_all:
+        if normalized_text is None:
+            lines = _lines_of(text, old)
+        else:
+            lines = _lines_of(normalized_text, old.replace("\r\n", "\n"))  # same line numbers
+        where = ", ".join(map(str, lines)) + (", …" if count > len(lines) else "")
         raise FsError(
-            f"{label}old text occurs {count} times in {path}; add context to make it unique "
-            "or pass replace_all=true"
+            f"{label}old text occurs {count} times in {path} (lines {where}); add context to make it "
+            "unique or pass replace_all=true"
         )
     if normalized_text is not None:
         crlfs = [match.start() - n for n, match in enumerate(re.finditer("\r\n", text))]
@@ -403,6 +672,9 @@ class _Planned:
     ops: list[tuple[str, str, bool]]
 
 
+EDIT_MISSES_IN_FULL = 3  # misses after these are reported in one line, without the closest text
+
+
 def _ops(old: str | None, new: str | None, replace_all: bool, edits: list[dict] | None) -> list:
     if edits:
         ops = [(e.get("old") or "", e.get("new") or "", bool(e.get("replace_all"))) for e in edits]
@@ -428,12 +700,34 @@ def _plan(path: str, ops: list, expected_sha256: str | None) -> _Planned:
     ):
         raise FsError(f"{path} changed since you read it; read it again before editing")
     results, skipped = [], []
+    failed: list[tuple[int, str]] = []
     for n, (o, nw, ra) in enumerate(ops, 1):
         if o == nw and o:
             skipped.append(n)  # an edit that changes nothing: skipped, not a reason to drop the rest
             continue
-        text, info = _apply_edit(text, path, o, nw, ra, f"edit {n}: " if len(ops) > 1 else "")
+        label = f"edit {n}: " if len(ops) > 1 else ""
+        try:
+            text, info = _apply_edit(text, path, o, nw, ra, label, closest=len(failed) < EDIT_MISSES_IN_FULL)
+        except FsError as exc:
+            # keep checking the edits after a miss, so one answer lists every miss (the 11-29 logs:
+            # 52 of 91 failed multi-edit calls stopped at an edit with more after it, never checked)
+            message = str(exc)
+            if failed:
+                before = [str(k) for k, _ in failed]
+                message += (
+                    f" (checked without edit{'s' if len(before) > 1 else ''} {', '.join(before)}, "
+                    f"which failed)"
+                )
+            failed.append((n, message))
+            continue
         results.append(info)
+    if len(failed) == 1:
+        raise FsError(failed[0][1])
+    if failed:
+        raise FsError(
+            f"{len(failed)} of {len(ops)} edits failed and nothing was written:\n"
+            + "\n".join(message for _, message in failed)
+        )
     return _Planned(path, text, encoding, data, original, results, skipped, ops)
 
 

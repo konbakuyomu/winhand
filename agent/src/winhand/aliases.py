@@ -14,6 +14,7 @@ Lossy adjustments (a clamp, an unsupported option dropped) are reported in the r
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 from typing import Any
@@ -237,6 +238,31 @@ def _number(value: Any) -> float | None:
     return None
 
 
+_RANGE = re.compile(r"\s*(\d+)\s*(?:-|:|\.\.)\s*(\d+)\s*")
+
+
+def _ranges(value: Any) -> Any:
+    """fs_read ranges as models also write them: "10-20,40-60", ["10-20", "40-60"], one flat pair
+    [10, 20], or the JSON text of a list. Anything else is left for the schema to refuse."""
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("["):
+            try:
+                return _ranges(json.loads(text))
+            except ValueError:
+                return value
+        value = [part for part in text.split(",") if part.strip()]
+    if isinstance(value, (list, tuple)):
+        if len(value) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in value):
+            return [list(value)]
+        out = []
+        for item in value:
+            m = _RANGE.fullmatch(item) if isinstance(item, str) else None
+            out.append([int(m.group(1)), int(m.group(2))] if m else item)
+        return out
+    return value
+
+
 # parameters that hold a path on this machine, per tool: %VARS%, $env:VARS and ~ are expanded
 # here, before the guard judges the call, so the rules and the tool see the same path
 PATHS: dict[str, tuple[str, ...]] = {
@@ -396,6 +422,11 @@ class Normalized:
 
     def _fs_read(self) -> None:
         args = self.args
+        for alias in ("line_ranges", "lineRanges"):
+            if alias in args and "ranges" not in args and "ranges" in self.props:
+                args["ranges"] = args.pop(alias)
+        if "ranges" in args:
+            args["ranges"] = _ranges(args["ranges"])
         end = _number(args.get("end_line"))
         if end is not None and "end_line" not in self.props:
             args.pop("end_line")
