@@ -15,6 +15,7 @@ headers = { Authorization = "Bearer ..." }
 [relay]
 url = "wss://mcp.example.com/agent"
 device_token = "..."
+# proxy = "http://127.0.0.1:7890"  # optional: http(s)/socks5 proxy, or ssh://<host-alias>
 
 [redact]                           # masked in every tool result (see redact.py)
 values = ["my-secret-domain.example"]
@@ -153,11 +154,38 @@ def entry_from_dict(name: str, entry: dict) -> ServerEntry:
     )
 
 
+_RELAY_PROXY_SCHEMES = ("http", "https", "socks5", "socks5h", "ssh")
+
+
+def valid_relay_proxy(value: str | None) -> str | None:
+    """Normalize an optional `[relay] proxy` value (`http(s)://`, `socks5(h)://`, or `ssh://alias`)."""
+    from urllib.parse import urlsplit
+
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    if any(ch.isspace() for ch in raw):
+        raise ValueError("连接通道不能包含空格")
+    parts = urlsplit(raw)
+    if parts.scheme.lower() not in _RELAY_PROXY_SCHEMES or not parts.hostname:
+        raise ValueError("连接通道应以 http://、https://、socks5:// 或 ssh:// 开头")
+    if parts.hostname.startswith("-"):
+        raise ValueError("主机名不能以 - 开头")
+    try:
+        _ = parts.port
+    except ValueError as exc:
+        raise ValueError("连接通道端口格式不正确") from exc
+    if parts.scheme.lower() == "ssh" and (parts.path not in ("", "/") or parts.query or parts.fragment):
+        raise ValueError("SSH 跳板应形如 ssh://host-alias 或 ssh://user@host-alias:443")
+    return raw
+
+
 @dataclass
 class Config:
     servers: list[ServerEntry] = field(default_factory=list)
     relay_url: str | None = None
     device_token: str | None = None
+    relay_proxy: str | None = None
     raw: dict = field(default_factory=dict)
     # [redact]: values masked in everything handed back to the model (see redact.py)
     redact: dict = field(default_factory=dict)
@@ -189,6 +217,7 @@ def load(path: Path | None = None) -> Config:
         servers=servers,
         relay_url=relay.get("url"),
         device_token=relay.get("device_token"),
+        relay_proxy=str(relay.get("proxy") or "").strip() or None,
         raw=raw,
         redact=dict(redact),
         context=dict(context),
@@ -224,12 +253,14 @@ def save(cfg: Config, path: Path | None = None) -> Path:
     path = path or config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = ["# winhand configuration", ""]
-    if cfg.relay_url or cfg.device_token:
+    if cfg.relay_url or cfg.device_token or cfg.relay_proxy:
         lines.append("[relay]")
         if cfg.relay_url:
             lines.append(f"url = {_toml_value(cfg.relay_url)}")
         if cfg.device_token:
             lines.append(f"device_token = {_toml_value(cfg.device_token)}")
+        if cfg.relay_proxy:
+            lines.append(f"proxy = {_toml_value(cfg.relay_proxy)}")
         lines.append("")
     if cfg.redact:
         lines.append("[redact]")

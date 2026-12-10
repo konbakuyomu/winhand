@@ -88,7 +88,7 @@ claude.ai 连接器 / 云端会话 ──HTTPS + OAuth──▶ 中转（Cloudfl
 - **agent**（`agent/`）：所有工具都在这里。
 - **中转**（`relay/`）：负责电脑清单与配对、OAuth、在线状态、一次性文件链接，以及断线时替正在执行的调用续传。转发的每个请求都加一个 `x-winhand-user` 头，agent 靠它认出经中转的调用。
   - 每台电脑的东西都在 `/pc/<名称>/` 下：`mcp`（和 `mcp/<服务>`）、`agent`、`t/<令牌>`、`hook/<事件>`、status.json。电脑看到的路径不带这个前缀，仍是 `/mcp` 等。
-  - agent 不需要知道自己的名字：链接和 hook 的前缀取自它连接的地址去掉末尾的 `/agent`（`config.relay_base`）。
+  - agent 不需要知道自己的名字：链接和 hook 的前缀取自它连接的地址去掉末尾的 `/agent`（`config.relay_base`）。`[relay] proxy` 可选填 `http(s)://`、`socks5://` 代理或 `ssh://<主机别名>` 跳板，由后端自己管理转发子进程，无需外部隧道脚本。
   - 首页列出每台电脑和它的连接器地址；在首页填电脑名称和主人口令，得到一条一次性安装命令，在那台电脑的 PowerShell 里运行即装好、配好、连上。
   - 部署：Cloudflare 用 Deploy 按钮，只要主人口令；自己的服务器用 `relay/selfhost/install.sh` 一条命令，再运行就是升级，先构建再换容器，检查不过自动回退。
 - **桌面端**（`desktop/`）：日常就用它。

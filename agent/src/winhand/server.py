@@ -147,6 +147,9 @@ Quick rules
   include/exclude) gives one zip; fs_upload_url(folder, extract=true) unpacks a zip or tar you send
   (all or nothing). Over about 8 MB pass size=<bytes>: one link per part, so no single request
   runs into a sandbox's 30 s limit. fs_read(paths=[...]) reads up to 20 files in one call.
+  A long Markdown or Python file: fs_read(path, outline=true) lists its headings or classes and
+  functions with their line ranges; then fs_read(path, ranges=[[start, end], ...]) reads just those
+  parts in one call. A multi-edit fs_edit that misses lists every edit that missed in one answer.
   Keep files you need later in winhand's scratch folder (context() names it; programs see
   %WINHAND_SCRATCH%), not in %TEMP%, which the owner clears. A folder there with a .keep file stays:
   once a week winhand asks the owner whether to move folders unchanged for 14 days to the Recycle Bin
@@ -347,16 +350,35 @@ secret_store.listeners.append(_refresh_instructions)
 READ_SEVERAL_MAX = 20
 
 
-def _read_several(paths: list[str], max_chars: int, encoding: str | None) -> dict:
+def _read_clash(paths, offset: int, limit: int, tail, ranges, outline: bool) -> str | None:
+    """fs_read's ways of choosing lines exclude one another: say so instead of guessing."""
+    lines_chosen = tail is not None or offset != 1 or limit != 2000
+    if ranges is not None:
+        if paths:
+            return "ranges reads several parts of one file: give path, not paths"
+        if lines_chosen or outline:
+            return "give ranges, or offset/limit/tail, or outline: one way of choosing lines at a time"
+    if outline and lines_chosen:
+        return "outline shows the whole file's headings; leave out offset/limit/tail (then read parts with ranges)"
+    return None
+
+
+def _read_several(paths: list[str], max_chars: int, encoding: str | None, outline: bool = False) -> dict:
     """fs_read(paths=[...]): text files and documents in one answer, the size budget shared out.
-    Pictures need fs_read(path) one at a time: they come back as images."""
+    Pictures need fs_read(path) one at a time: they come back as images. outline=True: each
+    text file's outline instead of its lines."""
     paths = list(dict.fromkeys(paths))[:READ_SEVERAL_MAX]
     share = max(2000, max_chars // max(1, len(paths)))
     files: list[dict] = []
     for one in paths:
         kind = media.kind_of(one)
         try:
-            if kind == "image":
+            if outline:
+                if kind in ("image", "document", "legacy_office"):
+                    files.append({"path": one, "error": "outline is for text files (Markdown, Python)"})
+                else:
+                    files.append(fs.fs_outline(one, max_chars=share, encoding=encoding))
+            elif kind == "image":
                 files.append({"path": one, "note": "a picture: read it with fs_read(path) to see it"})
             elif kind == "document":
                 full = winenv.long_path(one)
@@ -1265,18 +1287,43 @@ def build_server(
         encoding: Annotated[
             str | None, Field(description="Text: force the encoding, e.g. gbk (default: detected)")
         ] = None,
+        ranges: Annotated[
+            list[list[int]] | None,
+            Field(
+                description="Text: several parts of this file in one read, [[start, end], ...] (1-based, end included)"
+            ),
+        ] = None,
+        outline: Annotated[
+            bool,
+            Field(
+                description="Markdown headings or Python classes/functions with their line ranges, instead of the text"
+            ),
+        ] = False,
     ):
         """Read any file. Text: numbered lines (UTF-8/GBK/BOM detected) plus the file's sha256;
         also logs another program is still writing. Images: returned as a picture you can see.
         PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx): extracted text; PDF pages without
-        text (scans) come back as page images. Other binaries: use fs_send."""
+        text (scans) come back as page images. Other binaries: use fs_send. A long file:
+        outline=true first, then ranges for the parts you need."""
+        clash = _read_clash(paths, offset, limit, tail, ranges, outline)
+        if clash:
+            return {"error": clash}
         if paths:
             return await asyncio.to_thread(
-                _read_several, [*([path] if path else []), *paths], max_chars, encoding
+                _read_several, [*([path] if path else []), *paths], max_chars, encoding, outline
             )
         if not path:
             return {"error": "give path (or paths=[...] for several files)"}
         kind = media.kind_of(path)
+        if ranges is not None or outline:
+            if kind in ("image", "document", "legacy_office"):
+                what = "ranges" if ranges is not None else "outline"
+                return {
+                    "error": f"{what} is for text files; read {Path(path).name} with fs_read(path) (PDF: pages=...)"
+                }
+            if outline:
+                return await asyncio.to_thread(_fs, fs.fs_outline, path, max_chars, encoding)
+            return await asyncio.to_thread(_fs, fs.fs_read_ranges, path, ranges, max_chars, encoding)
         full = winenv.long_path(path)
         if kind in ("image", "document") and not os.path.isfile(full):
             return {"error": f"no such file: {path}"}

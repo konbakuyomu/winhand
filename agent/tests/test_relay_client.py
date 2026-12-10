@@ -286,3 +286,98 @@ for line in sys.stdin:
         relay.close()
         await relay.wait_closed()
     assert connections == 2
+
+
+async def test_ssh_jump_forwards_to_relay_and_cleans_up_child_process(monkeypatch, tmp_path):
+    from winhand import relay_client
+    from winhand.relay_client import run_tunnel
+
+    seen_hosts: list[str] = []
+
+    async def handler(ws):
+        seen_hosts.append(ws.request.headers.get("Host", ""))
+        hello = json.loads(await ws.recv())
+        assert hello["type"] == "hello"
+        await ws.wait_closed()
+
+    relay = await serve(handler, "127.0.0.1", 0)
+    remote_port = relay.sockets[0].getsockname()[1]
+
+    forwarder = tmp_path / "fake_ssh.py"
+    pid_file = tmp_path / "ssh.pid"
+    forwarder.write_text(
+        "import asyncio, os, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "spec = args[args.index('-L') + 1]\n"
+        "_, lport, _, rport = spec.split(':')\n"
+        "target = args[-1]\n"
+        "if target == 'broken-host':\n"
+        "    sys.stderr.write('Permission denied (publickey).\\n')\n"
+        "    sys.exit(255)\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "async def pipe(r, w):\n"
+        "    try:\n"
+        "        while data := await r.read(16384):\n"
+        "            w.write(data)\n"
+        "            await w.drain()\n"
+        "    finally:\n"
+        "        w.close()\n"
+        "async def handle(cr, cw):\n"
+        "    ur, uw = await asyncio.open_connection('127.0.0.1', int(rport))\n"
+        "    await asyncio.gather(pipe(cr, uw), pipe(ur, cw), return_exceptions=True)\n"
+        "async def main():\n"
+        "    srv = await asyncio.start_server(handle, '127.0.0.1', int(lport))\n"
+        "    async with srv:\n"
+        "        await srv.serve_forever()\n"
+        "asyncio.run(main())\n",
+        encoding="utf-8",
+    )
+
+    real_exec = asyncio.create_subprocess_exec
+
+    async def fake_exec(program, *args, **kwargs):
+        return await real_exec(sys.executable, str(forwarder), *args, **kwargs)
+
+    monkeypatch.setattr(relay_client.asyncio, "create_subprocess_exec", fake_exec)
+
+    statuses: list[tuple[str, dict]] = []
+    stop = asyncio.Event()
+
+    def on_status(state: str, **detail):
+        statuses.append((state, detail))
+        if state in ("online", "offline"):
+            stop.set()
+
+    await run_tunnel(
+        f"ws://relay.example.test:{remote_port}/agent",
+        "tok",
+        proxy="ssh://broken-host",
+        mcp=build_server(Config()),
+        stop=stop,
+        on_status=on_status,
+    )
+    assert any(s == "offline" and "Permission denied" in d.get("reason", "") for s, d in statuses)
+
+    statuses.clear()
+    stop = asyncio.Event()
+    await run_tunnel(
+        f"ws://relay.example.test:{remote_port}/agent",
+        "tok",
+        proxy="ssh://lax-via-dmit",
+        mcp=build_server(Config()),
+        stop=stop,
+        on_status=on_status,
+    )
+    relay.close()
+    await relay.wait_closed()
+
+    assert any(s == "online" for s, _ in statuses)
+    assert seen_hosts == [f"relay.example.test:{remote_port}"]
+    ssh_pid = int(pid_file.read_text().strip())
+    import psutil
+
+    for _ in range(40):
+        if not psutil.pid_exists(ssh_pid):
+            break
+        await asyncio.sleep(0.05)
+    assert not psutil.pid_exists(ssh_pid), "ssh forwarder process was not cleaned up"

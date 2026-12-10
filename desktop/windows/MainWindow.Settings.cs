@@ -8,13 +8,13 @@ namespace Winhand.Desktop;
 /// <summary>The relay page and local settings (startup, updates, local data, about).</summary>
 public sealed partial class MainWindow
 {
-    private TextBox? _relayUrl;
+    private TextBox? _relayUrl, _relayProxy;
     private PasswordBox? _relayToken;
     private ToggleSwitch? _autostart;
     private TextBlock? _configPath, _logsPath, _activityPath, _aboutText, _autostartHint;
-    private bool _relayUrlTouched;
+    private bool _relayUrlTouched, _relayProxyTouched;
     private Button? _relaySave;
-    private TextBlock? _relayUrlError, _relayHost, _relayDuration, _relayConfig;
+    private TextBlock? _relayUrlError, _relayProxyError, _relayHost, _relayDuration, _relayConfig;
     private ContentControl? _relayBadge;
     private InfoBar? _relayError, _autostartWarning;
     private StackPanel? _relayTokenSaved;
@@ -40,7 +40,16 @@ public sealed partial class MainWindow
             Children = { new Ellipse { Style = DotStyle(Tone.Success) }, saved }
         };
         _relaySave = ActionButton("保存并连接", () => _ = SaveRelayAsync(), accent: true);
+        _relayProxy = new TextBox
+        {
+            Header = "连接通道（可选）",
+            PlaceholderText = "留空直连；可填 http://127.0.0.1:7890 或 ssh://lax-via-dmit",
+            FontFamily = new FontFamily("Cascadia Mono, Consolas")
+        };
+        _relayProxyError = Text("通道地址应以 http://、https://、socks5:// 或 ssh:// 开头", "CriticalCaptionTextStyle");
+        _relayProxyError.Visibility = Visibility.Collapsed;
         _relayUrl.TextChanged += (_, _) => { _relayUrlTouched = true; ValidateRelayUrl(); };
+        _relayProxy.TextChanged += (_, _) => { _relayProxyTouched = true; ValidateRelayUrl(); };
         var form = Card(new StackPanel
         {
             Spacing = 16,
@@ -48,6 +57,7 @@ public sealed partial class MainWindow
             {
                 new StackPanel { Spacing = 4, Children = { _relayUrl, _relayUrlError } },
                 new StackPanel { Spacing = 8, Children = { PageControlRow(Text("设备令牌", "BodyTextStyle"), _relayTokenSaved), _relayToken } },
+                new StackPanel { Spacing = 4, Children = { _relayProxy, _relayProxyError } },
                 PageControlRow(_relaySave, Text("仅主动外连中转，不开放任何入站端口", "CaptionTextStyle"))
             }
         });
@@ -76,9 +86,18 @@ public sealed partial class MainWindow
     private void ValidateRelayUrl()
     {
         var url = _relayUrl!.Text.Trim();
-        var invalid = url.Length > 0 && !url.StartsWith("ws://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("wss://", StringComparison.OrdinalIgnoreCase);
-        _relayUrlError!.Visibility = invalid ? Visibility.Visible : Visibility.Collapsed;
-        _relaySave!.IsEnabled = !invalid;
+        var invalidUrl = url.Length > 0 && !url.StartsWith("ws://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("wss://", StringComparison.OrdinalIgnoreCase);
+        _relayUrlError!.Visibility = invalidUrl ? Visibility.Visible : Visibility.Collapsed;
+        var proxy = _relayProxy?.Text.Trim() ?? "";
+        var invalidProxy = proxy.Length > 0
+            && !proxy.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            && !proxy.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            && !proxy.StartsWith("socks5://", StringComparison.OrdinalIgnoreCase)
+            && !proxy.StartsWith("socks5h://", StringComparison.OrdinalIgnoreCase)
+            && !proxy.StartsWith("ssh://", StringComparison.OrdinalIgnoreCase);
+        if (_relayProxyError is not null)
+            _relayProxyError.Visibility = invalidProxy ? Visibility.Visible : Visibility.Collapsed;
+        _relaySave!.IsEnabled = !invalidUrl && !invalidProxy;
     }
 
     private void RenderRelayStatus(StatusView view)
@@ -180,6 +199,11 @@ public sealed partial class MainWindow
             _relayUrl.Text = Json.Str(_relay, "url") ?? "";
             _relayUrlTouched = false;
         }
+        if (_relayProxy is not null && !_relayProxyTouched)
+        {
+            _relayProxy.Text = Json.Str(_relay, "proxy") ?? "";
+            _relayProxyTouched = false;
+        }
         _relayToken!.PlaceholderText = Json.Bool(_relay, "has_token") ? "已保存；留空保持不变" : "粘贴中转生成的设备令牌";
         _relayTokenSaved!.Visibility = Json.Bool(_relay, "has_token") ? Visibility.Visible : Visibility.Collapsed;
         ValidateRelayUrl();
@@ -204,12 +228,14 @@ public sealed partial class MainWindow
         var parameters = new Dictionary<string, object?>
         {
             ["url"] = _relayUrl!.Text.Trim(),
-            ["token"] = _relayToken!.Password.Trim()
+            ["token"] = _relayToken!.Password.Trim(),
+            ["proxy"] = _relayProxy?.Text.Trim() ?? ""
         };
         if (await RequestAsync("set_relay", parameters) is { } snapshot)
         {
             _relayToken.Password = "";
             _relayUrlTouched = false;
+            _relayProxyTouched = false;
             ApplySnapshot(snapshot);
             RefreshStatus();
             ShowNotice("已保存", "正在用新的设置连接中转。", InfoBarSeverity.Success);

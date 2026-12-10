@@ -81,6 +81,19 @@ async def test_backend_reports_status_and_follows_relay_settings(tmp_path):
         saved = tomllib.loads((tmp_path / "config.toml").read_text(encoding="utf-8"))
         assert saved["relay"] == {"url": url, "device_token": "tok"}
 
+        bad_proxy = await backend.call("set_relay", url=url, proxy="ftp://nope")
+        assert bad_proxy["error"]["code"] == "invalid_proxy"
+
+        with_proxy = (await backend.call("set_relay", url=url, proxy="ssh://lax-via-dmit"))["result"]
+        assert with_proxy["relay"]["proxy"] == "ssh://lax-via-dmit"
+        saved = tomllib.loads((tmp_path / "config.toml").read_text(encoding="utf-8"))
+        assert saved["relay"] == {"url": url, "device_token": "tok", "proxy": "ssh://lax-via-dmit"}
+
+        cleared = (await backend.call("set_relay", url=url, proxy=""))["result"]
+        assert cleared["relay"]["proxy"] == ""
+        saved = tomllib.loads((tmp_path / "config.toml").read_text(encoding="utf-8"))
+        assert saved["relay"] == {"url": url, "device_token": "tok"}
+
         paused = (await backend.call("disconnect"))["result"]["status"]
         assert paused["state"] == "paused"
         state = (await backend.call("get_state"))["result"]

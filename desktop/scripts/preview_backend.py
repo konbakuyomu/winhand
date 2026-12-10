@@ -23,7 +23,7 @@ state = {
     "version": "0.3.5-preview", "generation": generation,
     "paths": {"home": home, "config": home + r"\config.toml",
               "activity": home + r"\activity", "logs": home + r"\logs"},
-    "relay": {"url": None, "has_token": False},
+    "relay": {"url": None, "has_token": False, "proxy": ""},
     "status": {"state": "unconfigured", "since": now, "generation": generation},
     "counts": {"ok": 0, "error": 0}, "activity": [], "sessions": [],
     "secrets": {"file": home + r"\secrets.env", "items": []},
@@ -54,7 +54,7 @@ def server_entry(name, runtime="stopped"):
 
 
 if scenario == "default":
-    state["relay"] = {"url": "wss://relay.example.com/agent", "has_token": True}
+    state["relay"] = {"url": "wss://relay.example.com/agent", "has_token": True, "proxy": ""}
     state["status"].update(state="online", relay="relay.example.com", since=now - 420,
                            connected_at=now - 420)
     state["counts"] = {"ok": 165, "error": 2}
@@ -132,7 +132,11 @@ def handle(method, params):
             parsed = urlsplit(url)
             if parsed.scheme not in ("ws", "wss") or not parsed.hostname:
                 raise ValueError("invalid_url", "中转地址必须是 ws:// 或 wss:// 地址")
-            state["relay"].update(url=url, has_token=bool(params.get("token")) or state["relay"]["has_token"])
+            state["relay"].update(
+                url=url,
+                has_token=bool(params.get("token")) or state["relay"]["has_token"],
+                proxy=str(params.get("proxy") or "").strip() if "proxy" in params else state["relay"].get("proxy", ""),
+            )
             state["mcp"]["base_url"] = ("https" if parsed.scheme == "wss" else "http") + "://" + parsed.netloc + "/mcp"
             for server in state["mcp"]["servers"]:
                 server["public_url"] = state["mcp"]["base_url"] + "/" + server["name"]

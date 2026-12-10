@@ -156,6 +156,7 @@ class Backend:
             run_tunnel(
                 self.cfg.relay_url,
                 self.cfg.device_token,
+                proxy=self.cfg.relay_proxy,
                 mcp=self.mcp,
                 services=self.services,
                 stop=self.tunnel_stop,
@@ -289,7 +290,11 @@ class Backend:
                 "activity": str(self.home / "activity"),
                 "logs": str(self.home / "logs"),
             },
-            "relay": {"url": self.cfg.relay_url, "has_token": bool(self.cfg.device_token)},
+            "relay": {
+                "url": self.cfg.relay_url,
+                "has_token": bool(self.cfg.device_token),
+                "proxy": self.cfg.relay_proxy or "",
+            },
             "mcp": self.mcp_state(),
             "status": self.status,
             "counts": dict(self.hub.counts),
@@ -319,7 +324,14 @@ class Backend:
             raise RpcError("invalid_url", "中转地址应形如 wss://your-domain/agent")
         if not token:
             raise RpcError("missing_token", "需要设备令牌")
-        self.cfg.relay_url, self.cfg.device_token = url, token
+        if "proxy" in params:
+            try:
+                proxy = config.valid_relay_proxy(str(params.get("proxy") or ""))
+            except ValueError as exc:
+                raise RpcError("invalid_proxy", str(exc)) from None
+        else:
+            proxy = self.cfg.relay_proxy
+        self.cfg.relay_url, self.cfg.device_token, self.cfg.relay_proxy = url, token, proxy
         config.save(self.cfg)
         self._cfg_stamp = local_mcp._config_stamp()
         await self.start_tunnel()

@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | `initialize` | `protocol_version: 1`，`connect?: bool`（默认 true，立即连接中转） | `protocol_version` + 快照 |
 | `get_state` | — | 快照 |
-| `set_relay` | `url`（ws:// 或 wss://），`token?`（留空沿用原令牌） | 保存到 config.toml 并重连，返回快照 |
+| `set_relay` | `url`（ws:// 或 wss://），`token?`（留空沿用原令牌），`proxy?`（可选：`http(s)://`、`socks5://` 或 `ssh://<主机别名>`，留空表示直连） | 保存到 config.toml 并重连，返回快照 |
 | `reconnect` | — | `{status}` |
 | `disconnect` | — | `{status}`，状态变为 `paused` |
 | `stop_session` | `id`，`force?` | 会话停止结果 |
@@ -40,7 +40,7 @@
 | `secrets_hide` | — | `{ok: true}`，App 已隐藏显示的值，截图恢复 |
 | `shutdown` | — | `{ok: true}`，随后退出 |
 
-快照字段：`version`、`generation`、`paths{home,config,activity,logs}`、`relay{url,has_token}`、`mcp`（见下）、`apps`（见下）、`secrets`（见下）、`status`、`counts{ok,error}`、`activity[]`（最近 200 条，含今天的审计日志）、`sessions[]`。
+快照字段：`version`、`generation`、`paths{home,config,activity,logs}`、`relay{url,has_token,proxy}`、`mcp`（见下）、`apps`（见下）、`secrets`（见下）、`status`、`counts{ok,error}`、`activity[]`（最近 200 条，含今天的审计日志）、`sessions[]`。
 
 本机 MCP 服务状态（快照里的 `mcp`、`mcp_*` 方法的结果、`mcp` 事件）：`base_url`（`https://<中转>/mcp`，未配置中转时为 null）和 `servers[]`。每个服务：配置字段（名字像密钥的 env/headers 值替换为 `••••••••`；保存时原样传回表示不修改）、`kind`（`stdio` / `http`）、`public_url`（远程客户端添加连接器用的地址）和 `status{state,error,pid,server{name,version},protocol,calls,sessions,started_at,last_used,stderr_tail[],log_file}`，`state` 为 `stopped` / `starting` / `running` / `error`。
 
