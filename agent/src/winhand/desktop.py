@@ -758,6 +758,90 @@ def in_front(hwnd: int) -> bool:
     return bool(front) and int(user32.GetAncestor(front, 2) or front) == hwnd  # GA_ROOT
 
 
+def _uncovered(rect: tuple[int, int, int, int], covers) -> list[tuple[int, int, int, int]]:
+    """The parts of rect (left, top, right, bottom) that none of the rectangles in covers lies over."""
+    parts = [rect] if rect[0] < rect[2] and rect[1] < rect[3] else []
+    for c_left, c_top, c_right, c_bottom in covers:
+        rest = []
+        for left, top, right, bottom in parts:
+            if c_left >= right or c_right <= left or c_top >= bottom or c_bottom <= top:
+                rest.append((left, top, right, bottom))
+                continue
+            if c_top > top:
+                rest.append((left, top, right, c_top))
+            if c_bottom < bottom:
+                rest.append((left, c_bottom, right, bottom))
+            band = (max(top, c_top), min(bottom, c_bottom))
+            if c_left > left:
+                rest.append((left, band[0], c_left, band[1]))
+            if c_right < right:
+                rest.append((c_right, band[0], right, band[1]))
+        parts = rest
+        if not parts:
+            break
+    return parts
+
+
+def _cover_of(hwnd) -> tuple[int, int, int, int] | None:
+    """The rectangle a window hides what lies below it with; None for one that hides nothing:
+    not shown, minimized, cloaked, click-through or translucent."""
+    if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd) or _cloaked(hwnd):
+        return None
+    style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    if style & 0x00000020:  # WS_EX_TRANSPARENT
+        return None
+    if style & 0x00080000:  # WS_EX_LAYERED
+        alpha, flags = wintypes.BYTE(), wintypes.DWORD()
+        if not user32.GetLayeredWindowAttributes(hwnd, None, ctypes.byref(alpha), ctypes.byref(flags)):
+            return None  # drawn with UpdateLayeredWindow: its own shape and transparency
+        if flags.value & 0x1 or (flags.value & 0x2 and alpha.value < 255):  # LWA_COLORKEY, LWA_ALPHA
+            return None
+    r = RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(r)) or r.right <= r.left or r.bottom <= r.top:
+        return None
+    return (r.left, r.top, r.right, r.bottom)
+
+
+def out_of_sight(hwnd: int) -> str | None:
+    """Whether nothing of this top-level window can be seen: "minimized", "covered" (the windows
+    above it lie over all of it that is on the screen) or None. Judged as Chromium judges its own
+    windows (ui/aura/native_window_occlusion_tracker_win.cc and gfx::IsWindowVisibleAndFullyOpaque,
+    read 2026-12-12): the windows above it in z-order count with their whole rectangle unless they
+    are hidden, minimized, cloaked, click-through or translucent. Chromium leaves out a few more
+    (tool windows, other programs' popups, windows with a shaped region); they count here, so that
+    this says covered rather once too often than once too rarely."""
+    if not IS_WINDOWS:
+        return None
+    _dpi_aware()
+    top = wintypes.HWND(hwnd)
+    if user32.IsIconic(top):
+        return "minimized"
+    r = RECT()
+    if not user32.GetWindowRect(top, ctypes.byref(r)):
+        return None
+    left, upper = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)  # SM_XVIRTUALSCREEN, Y
+    right, lower = left + user32.GetSystemMetrics(78), upper + user32.GetSystemMetrics(79)
+    covers: list[tuple[int, int, int, int]] = []
+    reached = []
+
+    def each(other, _):
+        if int(other or 0) == hwnd:
+            reached.append(True)
+            return False  # everything after it lies below it
+        cover = _cover_of(wintypes.HWND(other))
+        if cover:
+            covers.append(cover)
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(each), 0)  # front to back
+    if not reached:
+        return None
+    seen = _uncovered(
+        (max(r.left, left), max(r.top, upper), min(r.right, right), min(r.bottom, lower)), covers
+    )
+    return None if seen else "covered"
+
+
 @contextlib.contextmanager
 def background(hwnd):
     guard = BackgroundGuard(hwnd)

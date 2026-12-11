@@ -183,16 +183,20 @@ Quick rules
   keys with repeat=N, cursor_position; window=<title> takes that window's pixels and brings it to
   the front. screenshot(path=...) also saves the picture; a minimized window is shown for it and
   put back. Without a window, screenshot(wait='stable') looks at the window in front.
-  The person comes first. ui actions other than click, and window move/minimize, go on in the
-  background while they work in another window: no focus taken, no pointer moved. A control those
-  cannot reach answers BACKGROUND_UNAVAILABLE and nothing is done; ui click is then the real mouse,
-  your choice to make: it brings the window to the front. A classic menu bar is worked by Windows
-  with real input, so its window must be in front: window focus first. Real input (input, ui click,
-  keys and text, ocr clicks) and window focus/restore/maximize/close give way: while the person uses
-  the mouse or keyboard they answer owner_active within 2 s and do nothing. Then do what needs no
-  foreground, or wait with window(action='wait', state='owner_idle'), or ask them; do not retry in a
-  loop. After they press Ctrl+Alt+Shift+Backspace desktop actions are refused for a minute: ask them
-  before going on. A thin frame lines the screen while you operate it (not in screenshots).
+  The person comes first. ui actions other than click and focus, and window move/minimize, go on in
+  the background while they work in another window: no focus taken, no pointer moved. A control
+  those cannot reach answers BACKGROUND_UNAVAILABLE and nothing is done; ui click is then the real
+  mouse, your choice to make: it brings the window to the front, as ui focus does (the keyboard
+  focus is the front window's). Two kinds of window must be in front first (window focus), or they
+  answer BACKGROUND_UNAVAILABLE: one with a classic menu bar for its menus, which Windows works with
+  real input, and a Chromium/Electron window (Obsidian, VS Code, Chrome ...) that is minimized or
+  completely covered, which would come to the front by itself; prefer such a program's own command
+  line. Real input (input, ui click and focus, keys and text, ocr clicks) and window
+  focus/restore/maximize/close give way: while the person uses the mouse or keyboard they answer
+  owner_active within 2 s and do nothing. Then do what needs no foreground, or wait with
+  window(action='wait', state='owner_idle'), or ask them; do not retry in a loop. After they press
+  Ctrl+Alt+Shift+Backspace desktop actions are refused for a minute: ask them before going on. A
+  thin frame lines the screen while you operate it (not in screenshots).
   run and job_status name a sign-in or signing window that appeared while a command went quiet
   (`prompts`): it is probably what the command waits for; tell the person.
   A locked screen, a UAC prompt or a disconnected session cannot be seen or operated, and Windows
