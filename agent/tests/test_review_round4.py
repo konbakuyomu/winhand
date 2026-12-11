@@ -311,9 +311,9 @@ def test_only_the_persons_own_input_counts(monkeypatch, clock):
 
 
 def test_an_action_waits_while_the_person_uses_the_machine(monkeypatch, clock):
-    _owner_used_it(monkeypatch, clock, 1.0)
+    _owner_used_it(monkeypatch, clock, 4.0)
     said = presence.before("input click")
-    assert said["waited_for_owner_s"] == pytest.approx(presence.IDLE_S - 1.0, abs=0.3)
+    assert said["waited_for_owner_s"] == pytest.approx(presence.IDLE_S - 4.0, abs=0.3)
     busy_tick = [0]
 
     def always_busy():

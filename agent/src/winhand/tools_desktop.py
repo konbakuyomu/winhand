@@ -374,6 +374,7 @@ def _run_uia(hwnd: int, *, timeout_s: float = 60, **params: Any) -> dict:
 
 
 _VAGUE_TYPES = {"Pane", "Custom", "Window", ""}
+_FOREGROUND_STEPS = {"click", "keys", "type"}  # real mouse or keyboard: never a background action
 _VERB_PATTERNS = {
     "invoke": {"Invoke", "Toggle", "SelectionItem", "ExpandCollapse"},
     "toggle": {"Toggle"},
@@ -806,22 +807,38 @@ def _ui_act(
         if not done and target.get("native"):
             with desktop.background(hwnd):
                 done = desktop.native_act(target, action, value)
+    if not done and action in ("invoke", "toggle", "select"):
+        # Until 2026-12-12 these went on to a real click, bringing the window to the front unasked:
+        # an action that says it moves no mouse took the person's foreground and pointer.
+        offers = ", ".join(sorted(target.get("patterns") or ())) or "no control pattern"
+        raise desktop.BackgroundUnavailable(
+            f"BACKGROUND_UNAVAILABLE: this control cannot be used by {action} without the real mouse "
+            f"(it offers {offers}); nothing was done: {_public(target)}. ui(action='click', ...) on it is "
+            "a real mouse click: that brings the window to the front, moves the pointer and waits for the "
+            "person to be idle"
+        )
     rect = target.get("rect")
     if (
         not done
-        and action in ("click", "invoke", "toggle", "select")
+        and action == "click"
         and target.get("offscreen")
         and target.get("_element") is not None
         and "ScrollItem" in (target.get("patterns") or ())
     ):
         rect = uia.scroll_into_view(target["_element"], hwnd=hwnd) or rect  # a list row out of sight
-    if not done and action in ("click", "invoke", "toggle", "select") and rect:
+    if not done and action == "click" and rect:
         left, top, width, height = rect
         cx, cy = left + width // 2, top + height // 2
+        behind = not desktop.in_front(hwnd)
         try:
             desktop.window_action(hwnd, "focus")
-        except approvals.NotOperable:
-            raise
+        except (
+            approvals.NotOperable,
+            desktop.OwnerBusy,
+            desktop.OwnerStopped,
+            desktop.DesktopUnavailable,
+        ):
+            raise  # the person is using the machine, stopped the AI or refused: no click either
         except desktop.DesktopError:
             pass  # the control may be visible anyway (topmost, or already in front)
         if w.get("pid") and desktop.pid_at(cx, cy) != w["pid"]:
@@ -834,6 +851,8 @@ def _ui_act(
             )
         desktop.input_action("click", cx, cy, coordinates="screen")
         done = f"clicked at ({cx}, {cy})"
+        if behind and desktop.in_front(hwnd):
+            done += "; the window was brought to the front for it"
     if not done:
         raise desktop.DesktopError(f"the control does not support {action}: {_public(target)}")
 
@@ -940,8 +959,10 @@ def _ui_steps(w: dict, steps: list[dict], verify_wait_s: float) -> dict:
     for n, step in enumerate(steps, 1):
         action = (step.get("action") or "").strip()
         try:
-            # the stop keys end the steps here; keys and text wait for the person inside (window focus, input)
-            with presence.acting(f"ui step {n} {action}", background=background):
+            # the stop keys end the steps here; a real click, keys and text wait for the person
+            with presence.acting(
+                f"ui step {n} {action}", background=background and action not in _FOREGROUND_STEPS
+            ):
                 if action in ("keys", "type"):
                     text = step.get("value") or ""
                     desktop.require_operable(hwnd, f"按键：{text[:40]}" if action == "keys" else "输入文字")
@@ -1245,11 +1266,19 @@ def register(mcp: FastMCP) -> None:
         top: int | None = None,
         width: int | None = None,
         height: int | None = None,
-        state: Annotated[str, Field(description="For wait: exists (default) | gone")] = "exists",
+        state: Annotated[
+            str,
+            Field(
+                description="For wait: exists (default) | gone | owner_idle (no target: until the person "
+                "leaves mouse and keyboard alone, after owner_active)"
+            ),
+        ] = "exists",
         timeout_s: Annotated[float, Field(ge=0, le=40, description="For wait: how long at most")] = 20,
     ) -> dict:
         """List the visible windows and monitors, act on one window, or wait (up to 40 s) for a
-        window to appear or go away (an installer step, a dialog, a program starting)."""
+        window to appear or go away (an installer step, a dialog, a program starting). move and
+        minimize on a window behind the person's do not wait for them; focus, restore, maximize and
+        close do."""
 
         if action == "read":
             action = "list"
@@ -1261,6 +1290,8 @@ def register(mcp: FastMCP) -> None:
                 if screen != "ok":
                     out.update(desktop=screen, note=desktop.DESKTOP_MESSAGES[screen])
                 return out
+            if action == "wait" and state == "owner_idle":
+                return presence.wait_idle(timeout_s)
             if target is None:
                 raise ValueError("give target (title part, process name or handle)")
             if action == "wait":
@@ -1397,7 +1428,9 @@ def register(mcp: FastMCP) -> None:
         open menus too) by name instead of pixels, also in classic Win32/WinForms/Delphi programs
         and installers. A program that draws its own interface (no controls): use ocr.
         inspect lists them, each with a ref; invoke/toggle/select/set_value/... find one by ref or
-        name/automation_id/type and use it without moving the mouse; click is a real mouse click on it.
+        name/automation_id/type and use it without moving the mouse or taking the foreground; a control
+        they cannot reach that way answers BACKGROUND_UNAVAILABLE and nothing is done. click is a real
+        mouse click on it: the window comes to the front, and it waits for the person to be idle.
         Actions run once, then read back the control. verified=true means its observable state
         matches; false means a mismatch; null means the outcome cannot be confirmed. A dialog or popup
         of the window that the action opened is listed in new_windows; other new windows are only
@@ -1429,7 +1462,8 @@ def register(mcp: FastMCP) -> None:
                 desktop.require_capture(w)  # a password manager's control text is as private as its picture
                 return _ui_inspect(w, filter, name, automation_id, control_type)
             # waits while the person uses the machine, unless it can go on in the background
-            with presence.acting(f"ui {action}", background=desktop.background_ok(w)) as said:
+            background = action not in _FOREGROUND_STEPS and desktop.background_ok(w)
+            with presence.acting(f"ui {action}", background=background) as said:
                 out = _ui_act(
                     w,
                     action,

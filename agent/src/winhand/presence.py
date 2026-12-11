@@ -5,13 +5,17 @@ the middle of whatever the person at the machine is doing. Now:
 
 - A desktop action (input, a ui action, an ocr click, a window action) waits while the person has
   used the mouse or keyboard in the last `owner_idle_s` seconds, for at most WAIT_S, and then answers
-  that the person is using the machine. Input winhand sent itself does not count, nor does the
-  person answering one of winhand's own dialogs (an approval, a secret, a file picker).
+  owner_active: the person is using the machine. The wait is short (2026-12-12: of 58 failed desktop
+  calls in two weeks, 31 were a 10 s wait that ended this way, and 8 retries waited again); a caller
+  that wants to wait for the person asks for it: wait_idle, window(action='wait', state='owner_idle').
+  Input winhand sent itself does not count, nor does the person answering one of winhand's own
+  dialogs (an approval, a secret, a file picker).
 - A ui action in the background does not wait (Epic 004, 2026-11-25): it runs under
   desktop.BackgroundGuard, takes no foreground and sends no input, so it cannot land in the middle of
-  what the person types. Background means the window in front belongs to another program and the
-  target is not WPF (desktop.background_ok). A foreground step inside one (the real click a ui action
-  falls back to, keys and text in steps) still waits.
+  what the person types. Background means the window in front is not the target or one of its
+  dialogs, and the target is not WPF (desktop.background_ok). Moving or minimizing an ordinary window
+  behind the person's is background too (desktop.quiet_window_action). A real click (ui click), keys
+  and text in steps are foreground input and wait.
 - Ctrl+Alt+Shift+Backspace stops the AI's desktop actions: they are refused for STOP_S after it,
   and the answer says the person stopped them. The keys are registered when winhand starts (live test
   2026-11-01: registered only at the first desktop action, a press right after an update was missed),
@@ -30,6 +34,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import os
 import sys
 import threading
 import time
@@ -37,7 +42,8 @@ from collections.abc import Iterator
 from time import time as _wall  # the stop file holds wall time: other processes read it
 
 IDLE_S = 5.0  # the owner counts as using the machine for this long after their last input
-WAIT_S = 10.0  # a desktop action waits at most this long for them (an approval may still take ~40 s)
+WAIT_S = 2.0  # a desktop action waits at most this long for them (an approval may still take ~40 s)
+IDLE_WAIT_S = 40.0  # wait_idle: the longest one call waits for them to stop
 STOP_S = 60.0  # desktop actions are refused this long after the stop keys
 OURS_MS = 500  # input that arrives this soon after winhand sent some is winhand's own
 BORDER_LINGER_S = 2.0
@@ -53,6 +59,9 @@ _stopped: float | None = None  # time.monotonic() of the stop keys
 _active = 0  # desktop actions running now
 _quiet_since = 0.0
 _local = threading.local()
+# In dwExtraInfo of input winhand sends that no program should act on (desktop._unlock_foreground):
+# this process's own mark, new at each start, never 0.
+TAG = int.from_bytes(os.urandom(4), "little") | 1
 
 
 def settings() -> dict:
@@ -210,12 +219,41 @@ def before(what: str, wait: bool = True) -> dict:
             return before(what)
         if time.monotonic() - began >= WAIT_S:
             raise desktop.OwnerBusy(
-                f"the person at this computer is using the mouse or keyboard (last {ago:.0f} s ago); waited "
-                f"{WAIT_S:.0f} s and did nothing ({what}). Try again later, or ask them to leave it to you"
+                f"owner_active: the person at this computer is using the mouse or keyboard (last {ago:.0f} s "
+                f"ago); nothing was done ({what}). Do what needs no foreground meanwhile, wait for them with "
+                "window(action='wait', state='owner_idle'), or ask them to leave it to you; do not just retry"
             )
         time.sleep(POLL_S)
     waited = time.monotonic() - began
     return {"waited_for_owner_s": round(waited, 1)} if waited >= POLL_S else {}
+
+
+def wait_idle(timeout_s: float = IDLE_WAIT_S) -> dict:
+    """Wait until the person has left the mouse and keyboard alone for owner_idle_s: what a caller
+    does after owner_active when it would rather wait than do something else."""
+    conf = settings()
+    began = time.monotonic()
+    deadline = began + max(0.0, min(float(timeout_s), IDLE_WAIT_S))
+    ago = owner_input_ago(conf["idle_s"]) if conf["yield"] else None
+    while ago is not None and time.monotonic() < deadline and not stopped_left():
+        time.sleep(POLL_S)
+        ago = owner_input_ago(conf["idle_s"])
+    out: dict = {
+        "matched": ago is None,
+        "state": "owner_idle",
+        "waited_s": round(time.monotonic() - began, 1),
+    }
+    if ago is not None:
+        out["last_input_s_ago"] = round(ago, 1)
+        out["note"] = (
+            "the person is still using the mouse or keyboard; call again to keep waiting, or ask them"
+        )
+    if left := stopped_left():
+        out["matched"] = False
+        out["note"] = (
+            f"the person pressed {STOP_KEYS}: desktop actions are refused for {left:.0f} s more; ask them"
+        )
+    return out
 
 
 @contextlib.contextmanager

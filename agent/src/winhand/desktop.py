@@ -42,6 +42,10 @@ class OwnerBusy(DesktopError):
     """The person at the machine is using the mouse or keyboard (presence.py)."""
 
 
+class BackgroundUnavailable(DesktopError):
+    """The action has no way that leaves the foreground and the real mouse alone; nothing was done."""
+
+
 class OwnerStopped(DesktopError):
     """The person pressed the stop keys (presence.py)."""
 
@@ -706,16 +710,36 @@ class BackgroundGuard:
 def background_ok(w: dict) -> bool:
     """A ui action on window w may go on while the person uses the machine (presence.acting with
     background=True): it runs under BackgroundGuard, takes no foreground and sends no input. Not when
-    the window in front belongs to w's program (the person is working in it) and not for WPF, whose
-    controls take the focus themselves."""
+    the person works in w itself or in a window of its owner chain (w's dialog, or the window w is a
+    dialog of), and not for WPF, whose controls take the focus themselves. Another window of the same
+    program is not theirs to give way for (2026-12-12; until then the processes were compared, so
+    every Store app, sharing one host process, counted as the one in front)."""
     if not IS_WINDOWS or host_kind(w.get("class") or "") == "wpf":
         return False
     front = user32.GetForegroundWindow()
-    if not front:
-        return True
-    pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(front, ctypes.byref(pid))
-    return pid.value != w.get("pid")
+    return not front or root_owner(front) != root_owner(w["hwnd"])
+
+
+WS_EX_TOPMOST = 0x00000008
+
+
+def quiet_window_action(w: dict, action: str) -> bool:
+    """Moving or minimizing window w does not disturb the person, so it need not wait for them
+    (presence.acting with background=True): neither activates a window that is not in front
+    (_window_act), and w stays behind theirs. Only an ordinary window behind the person's: not the
+    one in front nor of its owner chain, not topmost (it would lie over theirs wherever it goes), and
+    for a move not minimized or maximized (that restores it first; restore, maximize and close still
+    wait: close may open a save dialog in front)."""
+    if not IS_WINDOWS or action not in ("move", "minimize"):
+        return False
+    hwnd = w["hwnd"]
+    front = user32.GetForegroundWindow()
+    if front and root_owner(front) == root_owner(hwnd):
+        return False
+    if user32.GetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE) & WS_EX_TOPMOST:
+        return False
+    handle = wintypes.HWND(hwnd)
+    return action == "minimize" or not (user32.IsIconic(handle) or user32.IsZoomed(handle))
 
 
 def root_owner(hwnd: int) -> int:
@@ -951,10 +975,34 @@ def find_window(selector: str | int) -> dict:
     raise DesktopError(f"no window matches {selector!r}; visible programs: {programs}")
 
 
+VK_NONAME = 0xFC
+
+
+def _unlock_foreground() -> None:
+    """Windows lets the process that sent the latest input set the foreground window. The key sent
+    for that is one no program acts on (VK_NONAME, as the Cua driver does, inject.rs
+    force_foreground_assisted), not Alt as before 2026-12-12: a tapped Alt lights the menu bar of the
+    window the person is in, and their next letter opens a menu. It carries winhand's mark
+    (presence.TAG), so whoever listens to raw input can tell it from the person's."""
+    from . import presence
+
+    events = (INPUT * 2)()
+    for event, flags in zip(events, (0, 0x0002), strict=True):  # down, KEYEVENTF_KEYUP
+        event.type = 1
+        event.u.ki = KEYBDINPUT(VK_NONAME, 0, flags, 0, presence.TAG)
+    user32.SendInput(2, events, ctypes.sizeof(INPUT))
+    presence.note_sent()
+
+
 def _force_foreground(hwnd) -> bool:
+    """Bring a window to the front. True: it is in front now. Raises OwnerBusy when a window of
+    another program came to the front meanwhile: the person chose it, it stays."""
+    target = int(getattr(hwnd, "value", hwnd) or 0)  # a wintypes.HWND never equals the handle as a number
+    hwnd = wintypes.HWND(target)
+    was = user32.GetForegroundWindow()
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-    if user32.GetForegroundWindow() == hwnd:
+    if user32.GetForegroundWindow() == target:
         return True
     # Windows only lets the process that owns the foreground hand it over. Sharing the input
     # queue of the current foreground thread (and the target's) makes this thread count as it.
@@ -973,21 +1021,26 @@ def _force_foreground(hwnd) -> bool:
     for thread in threads:
         user32.AttachThreadInput(me, thread, True)
     try:
-        user32.keybd_event(0x12, 0, 0, 0)  # a tapped Alt also counts as recent input
-        user32.keybd_event(0x12, 0, 2, 0)
-        from . import presence
-
-        presence.note_sent()
+        _unlock_foreground()
         user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
     finally:
         for thread in threads:
             user32.AttachThreadInput(me, thread, False)
     time.sleep(0.15)
-    if user32.GetForegroundWindow() != hwnd:
-        user32.SwitchToThisWindow(hwnd, True)
-        time.sleep(0.2)
-    return user32.GetForegroundWindow() == hwnd
+    now = user32.GetForegroundWindow()
+    if now == target:
+        return True
+    if now and now != was and root_owner(now) != root_owner(target):
+        # neither the window that was in front nor the target or a dialog of it: someone switched in
+        # these 150 ms. Forcing the target forward now would take the window they just chose.
+        raise OwnerBusy(
+            "owner_active: another window came to the front while this one was being brought forward "
+            "(the person switched to it?); it was left there and nothing was sent"
+        )
+    user32.SwitchToThisWindow(hwnd, True)
+    time.sleep(0.2)
+    return user32.GetForegroundWindow() == target
 
 
 _WINDOW_ACTIONS = {
@@ -1017,7 +1070,8 @@ def window_action(
         require_operable(hwnd, _WINDOW_ACTIONS[action])
     from . import presence
 
-    with presence.acting(f"window {action}"):
+    # moving or minimizing a window behind the person's waits for nobody; the rest gives way
+    with presence.acting(f"window {action}", background=quiet_window_action(w, action)):
         return _window_act(w, hwnd, action, left, top, width, height)
 
 

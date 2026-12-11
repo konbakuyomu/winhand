@@ -39,22 +39,24 @@ def test_a_background_action_goes_on_while_the_person_types(monkeypatch, clock):
     began = clock[0]
     with presence.acting("ui invoke", background=True) as said:
         assert said == {} and clock[0] == began
-    with presence.acting("ui invoke") as said:  # a foreground one still waits
-        assert said["waited_for_owner_s"] == pytest.approx(presence.IDLE_S - 0.5, abs=0.3)
+    _person_typed(monkeypatch, clock, 4.0)  # about to be idle: a foreground one still waits for that
+    with presence.acting("ui click") as said:
+        assert said["waited_for_owner_s"] == pytest.approx(presence.IDLE_S - 4.0, abs=0.3)
 
 
 def test_a_foreground_step_inside_a_background_action_waits_once(monkeypatch, clock):
-    _person_typed(monkeypatch, clock, 0.5)
+    _person_typed(monkeypatch, clock, 4.0)
     with presence.acting("ui invoke", background=True) as outer:
         assert outer == {}
-        with presence.acting("window focus") as focus:  # the real click a ui action falls back to
-            assert focus["waited_for_owner_s"] == pytest.approx(presence.IDLE_S - 0.5, abs=0.3)
+        with presence.acting("window focus") as focus:  # keys or text in steps bring the window forward
+            assert focus["waited_for_owner_s"] == pytest.approx(presence.IDLE_S - 4.0, abs=0.3)
             _person_typed(monkeypatch, clock, 0.5)
             with presence.acting("input click") as click:
                 assert click == {}  # this chain has waited already
+        _person_typed(monkeypatch, clock, 4.0)
         with presence.acting("window focus") as again:  # a second foreground step waits again
             assert "waited_for_owner_s" in again
-    _person_typed(monkeypatch, clock, 0.5)
+    _person_typed(monkeypatch, clock, 4.0)
     with presence.acting("input click") as fresh:  # nesting state does not leak out
         assert "waited_for_owner_s" in fresh
 
@@ -69,36 +71,43 @@ def test_the_stop_keys_refuse_background_actions_too(monkeypatch, clock):
 
 
 class _User32:
-    def __init__(self, front, pids):
-        self.front, self.pids = front, pids
+    """Windows 5 and 6 belong to one program; 7 is a dialog of 6."""
+
+    owners = {7: 6}
+
+    def __init__(self, front):
+        self.front = front
 
     def GetForegroundWindow(self):
         return self.front
 
-    def GetWindowThreadProcessId(self, hwnd, pid):
-        pid._obj.value = self.pids.get(hwnd, 0)
-        return 1
+    def GetAncestor(self, hwnd, flag):
+        assert flag == 3  # GA_ROOTOWNER
+        return self.owners.get(hwnd.value, hwnd.value)
 
 
 @pytest.mark.parametrize(
     "window,front,expected",
     [
-        ({"class": "Edit", "pid": 200}, 5, True),  # the person works in another program
-        ({"class": "Edit", "pid": 100}, 5, False),  # the person works in this one
-        ({"class": "HwndWrapper[app;;1]", "pid": 200}, 5, False),  # WPF takes the focus itself
-        ({"class": "ApplicationFrameWindow", "pid": 200}, 5, True),
-        ({"class": "Edit", "pid": 200}, None, True),  # nothing in front
+        ({"class": "Edit", "hwnd": 9}, 5, True),  # the person works in another program
+        ({"class": "Edit", "hwnd": 5}, 5, False),  # the person works in this window
+        ({"class": "Edit", "hwnd": 6}, 5, True),  # in another window of the same program: not this one
+        ({"class": "Edit", "hwnd": 6}, 7, False),  # in this window's dialog
+        ({"class": "#32770", "hwnd": 7}, 6, False),  # in the window this dialog belongs to
+        ({"class": "HwndWrapper[app;;1]", "hwnd": 9}, 5, False),  # WPF takes the focus itself
+        ({"class": "ApplicationFrameWindow", "hwnd": 9}, 5, True),
+        ({"class": "Edit", "hwnd": 9}, None, True),  # nothing in front
     ],
 )
-def test_background_needs_another_program_in_front_and_no_wpf(monkeypatch, window, front, expected):
+def test_background_is_judged_by_window_and_owner_chain(monkeypatch, window, front, expected):
     monkeypatch.setattr(desktop, "IS_WINDOWS", True)
-    monkeypatch.setattr(desktop, "user32", _User32(front, {5: 100}), raising=False)
+    monkeypatch.setattr(desktop, "user32", _User32(front), raising=False)
     assert desktop.background_ok(window) is expected
 
 
 def test_never_background_off_windows(monkeypatch):
     monkeypatch.setattr(desktop, "IS_WINDOWS", False)
-    assert desktop.background_ok({"class": "Edit", "pid": 200}) is False
+    assert desktop.background_ok({"class": "Edit", "hwnd": 9}) is False
 
 
 async def test_the_ui_tool_asks_presence_for_a_background_action(monkeypatch):

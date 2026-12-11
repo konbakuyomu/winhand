@@ -578,6 +578,152 @@ def test_background_controls_keep_notepad_foreground(test_form):
         notepad.wait(timeout=10)
 
 
+_TWIN_FORMS = r"""
+Add-Type -AssemblyName System.Windows.Forms
+$a = New-Object Windows.Forms.Form -Property @{ Text = 'winhand-twin-front'; StartPosition = 'Manual'; Left = 40; Top = 40; Width = 360; Height = 200 }
+$a.Controls.Add((New-Object Windows.Forms.TextBox -Property @{ Left = 20; Top = 20; Width = 300 }))
+$b = New-Object Windows.Forms.Form -Property @{ Text = 'winhand-twin-behind'; StartPosition = 'Manual'; Left = 460; Top = 40; Width = 420; Height = 220 }
+$box = New-Object Windows.Forms.TextBox -Property @{ Name = 'NameBox'; Left = 20; Top = 20; Width = 360 }
+$btn = New-Object Windows.Forms.Button -Property @{ Name = 'Go'; Text = 'Press me'; Left = 20; Top = 70; Width = 160; Height = 50 }
+$chk = New-Object Windows.Forms.CheckBox -Property @{ Text = 'Remember me'; Left = 200; Top = 80; Width = 180 }
+$btn.Add_Click({ $b.Text = 'winhand-twin-behind pressed: ' + $box.Text + ' / ' + $chk.Checked })
+$b.Controls.AddRange(@($box, $btn, $chk))
+$b.Show()
+[Windows.Forms.Application]::Run($a)
+"""
+
+
+@pytest.fixture
+def twin_forms(tmp_path):
+    """Two unrelated windows of one program, on one thread: neither owns the other, neither is topmost."""
+    script = tmp_path / "twins.ps1"
+    script.write_text(_TWIN_FORMS, encoding="utf-8-sig")
+    proc = subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)])
+    from winhand import desktop
+
+    try:
+        for _ in range(240):  # PowerShell loading WinForms on a fresh CI runner has taken over 15 s
+            try:
+                forms = (
+                    desktop.find_window("winhand-twin-front"),
+                    desktop.find_window("winhand-twin-behind"),
+                )
+                break
+            except desktop.DesktopError:
+                time.sleep(0.25)
+        else:
+            pytest.fail("the twin test forms did not appear")
+        yield forms
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+@pytest.fixture
+def notepad_front():
+    """Notepad in front, as the window the person works in; its handle."""
+    from winhand import desktop
+
+    before = desktop.top_level_handles()
+    notepad = subprocess.Popen(["notepad.exe"])
+    hwnd = None
+    try:
+        for _ in range(240):
+            found = [
+                w
+                for w in desktop.windows()
+                if w["process"].lower() == "notepad.exe" and w["hwnd"] not in before
+            ]
+            if found:
+                hwnd = found[0]["hwnd"]
+                break
+            time.sleep(0.25)
+        else:
+            pytest.fail("notepad did not appear")
+        assert desktop._force_foreground(hwnd)
+        yield hwnd
+    finally:
+        if hwnd is not None:
+            desktop.user32.PostMessageW(hwnd, 0x0010, 0, 0)
+        notepad.wait(timeout=10)
+
+
+def _z_order() -> list[int]:
+    """Top-level windows from the top down."""
+    from ctypes import wintypes
+
+    from winhand import desktop
+
+    desktop.user32.GetTopWindow.restype = wintypes.HWND
+    desktop.user32.GetTopWindow.argtypes = [wintypes.HWND]
+    out, hwnd = [], desktop.user32.GetTopWindow(None)
+    while hwnd:
+        out.append(hwnd)
+        hwnd = desktop.user32.GetWindow(wintypes.HWND(hwnd), 2)  # GW_HWNDNEXT
+    return out
+
+
+def test_window_focus_brings_a_window_forward_and_says_so(twin_forms, notepad_front):
+    """Epic 004 ticket 4: the key that unlocks the foreground is no longer Alt, and focus no longer
+    answers 'Windows refused' for a window that did come forward (a handle object was compared with
+    a number)."""
+    from winhand import desktop
+
+    _, behind = twin_forms
+    for hwnd in (behind["hwnd"], notepad_front, behind["hwnd"]):
+        desktop.window_action(hwnd, "focus")  # raises when the window is not in front afterwards
+        assert desktop.user32.GetForegroundWindow() == hwnd
+
+
+def test_another_window_of_the_program_in_front_is_background(twin_forms):
+    """Epic 004 ticket 4: the person in one window of a program, the AI on another window of it
+    (same process, same thread): a background action, and the foreground stays where it is."""
+    from winhand import desktop
+    from winhand.tools_desktop import _ui_act
+
+    front, behind = twin_forms
+    assert front["pid"] == behind["pid"]
+    assert desktop._force_foreground(front["hwnd"])
+    assert desktop.user32.GetForegroundWindow() == front["hwnd"]
+    assert desktop.background_ok(behind) and not desktop.background_ok(front)
+    for action, arguments in (
+        ("set_value", {"automation_id": "NameBox", "value": "twin"}),
+        ("toggle", {"name": "Remember me"}),
+        ("invoke", {"name": "Press me"}),
+    ):
+        done = _ui_act(behind, action, **arguments)
+        assert done["done"] and "clicked at" not in done["done"], done
+        assert desktop.user32.GetForegroundWindow() == front["hwnd"], f"{action} took the foreground"
+        style = desktop.user32.GetWindowLongPtrW(behind["hwnd"], desktop.GWL_EXSTYLE)
+        assert not style & desktop.WS_EX_NOACTIVATE and desktop.user32.IsWindowEnabled(behind["hwnd"])
+    assert desktop.find_window(behind["hwnd"])["title"] == "winhand-twin-behind pressed: twin / True"
+
+
+def test_moving_and_minimizing_a_window_behind_waits_for_nobody(twin_forms, notepad_front, monkeypatch):
+    """Epic 004 ticket 4: while the person types in Notepad, an ordinary window behind it is moved
+    and minimized at once; Notepad stays in front and on top. restore still gives way, within 2 s."""
+    from winhand import desktop, presence
+
+    _, behind = twin_forms
+    hwnd = behind["hwnd"]
+    monkeypatch.setattr(presence, "owner_input_ago", lambda idle_s=presence.IDLE_S: 0.1)  # typing now
+    began = time.monotonic()
+    desktop.window_action(hwnd, "move", left=300, top=200, width=500, height=300)
+    assert time.monotonic() - began < presence.WAIT_S  # it did not wait for the person
+    moved = desktop.find_window(hwnd)
+    for key, wanted in (("left", 300), ("top", 200), ("width", 500), ("height", 300)):
+        assert abs(moved[key] - wanted) <= 20, moved  # the visible frame is a few pixels inside
+    order = _z_order()
+    assert desktop.user32.GetForegroundWindow() == notepad_front
+    assert order.index(notepad_front) < order.index(hwnd)  # not over the person's window
+    desktop.window_action(hwnd, "minimize")
+    assert desktop.user32.IsIconic(hwnd) and desktop.user32.GetForegroundWindow() == notepad_front
+    began = time.monotonic()
+    with pytest.raises(desktop.OwnerBusy, match="^owner_active: "):
+        desktop.window_action(hwnd, "restore")
+    assert time.monotonic() - began < presence.WAIT_S + 1.5 and desktop.user32.IsIconic(hwnd)
+
+
 _OPENER_FORM = r"""
 Add-Type -AssemblyName System.Windows.Forms
 $f = New-Object Windows.Forms.Form -Property @{ Text = 'winhand-opener-test'; Width = 360; Height = 200 }
