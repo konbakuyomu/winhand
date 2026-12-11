@@ -186,9 +186,10 @@ Quick rules
   The person comes first. ui actions other than click, and window move/minimize, go on in the
   background while they work in another window: no focus taken, no pointer moved. A control those
   cannot reach answers BACKGROUND_UNAVAILABLE and nothing is done; ui click is then the real mouse,
-  your choice to make: it brings the window to the front. Real input (input, ui click, keys and
-  text, ocr clicks) and window focus/restore/maximize/close give way: while the person uses the
-  mouse or keyboard they answer owner_active within 2 s and do nothing. Then do what needs no
+  your choice to make: it brings the window to the front. A classic menu bar is worked by Windows
+  with real input, so its window must be in front: window focus first. Real input (input, ui click,
+  keys and text, ocr clicks) and window focus/restore/maximize/close give way: while the person uses
+  the mouse or keyboard they answer owner_active within 2 s and do nothing. Then do what needs no
   foreground, or wait with window(action='wait', state='owner_idle'), or ask them; do not retry in a
   loop. After they press Ctrl+Alt+Shift+Backspace desktop actions are refused for a minute: ask them
   before going on. A thin frame lines the screen while you operate it (not in screenshots).

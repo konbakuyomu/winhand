@@ -723,6 +723,50 @@ def _ui_inspect(
     return listed
 
 
+def _act_in_place(hwnd: int, target: dict, action: str, value: str | None) -> str | None:
+    """The action through the control itself (a posted click, its UI Automation pattern, a window
+    message), under BackgroundGuard: no focus taken, no pointer moved. None when the control offers
+    no such way."""
+    done = None
+    patterns = set(target.get("patterns") or ())
+    can = action == "focus" or patterns & _VERB_PATTERNS.get(action, set())
+    if (
+        target.get("native")
+        and action in ("invoke", "toggle", "select")
+        and target.get("type") in ("Button", "CheckBox", "RadioButton")
+    ):
+        # a posted click: UI Automation's Invoke waits while the button's handler runs,
+        # all the time a modal dialog it opens stays open
+        with desktop.background(hwnd):
+            done = desktop.native_act(target, action, value)
+    if not done and target.get("_element") is not None and can:
+        handler = action in ("invoke", "toggle", "select", "expand")
+        try:
+            done = uia.act(
+                target["_element"],
+                action,
+                value,
+                timeout=INVOKE_WAIT_S if handler else uia.TIMEOUT_S,
+                hwnd=hwnd,
+            )
+        except uia.NoAnswer:
+            if not handler:
+                raise
+            # the program is still in the control's handler, typically a dialog it opened
+            done = "sent; the program has not finished handling it (a dialog it opened may be waiting)"
+    elif not done and target.get("uia_index") is not None and can:
+        with desktop.background(hwnd):
+            done = _run_uia(
+                hwnd, Mode="act", Index=target["uia_index"], ExpectName=target["_expect"],
+                ExpectId=",".join(map(str, target.get("_runtime_id", []))),
+                Do=action, Value=value,
+            )["done"]  # fmt: skip
+    if not done and target.get("native"):
+        with desktop.background(hwnd):
+            done = desktop.native_act(target, action, value)
+    return done
+
+
 def _ui_act(
     w: dict,
     action: str,
@@ -771,42 +815,20 @@ def _ui_act(
     before = _window_handles()
     done = None
     if action != "click":
-        patterns = set(target.get("patterns") or ())
-        can = action == "focus" or patterns & _VERB_PATTERNS.get(action, set())
-        if (
-            target.get("native")
-            and action in ("invoke", "toggle", "select")
-            and target.get("type") in ("Button", "CheckBox", "RadioButton")
-        ):
-            # a posted click: UI Automation's Invoke waits while the button's handler runs,
-            # all the time a modal dialog it opens stays open
-            with desktop.background(hwnd):
-                done = desktop.native_act(target, action, value)
-        if not done and target.get("_element") is not None and can:
-            handler = action in ("invoke", "toggle", "select", "expand")
-            try:
-                done = uia.act(
-                    target["_element"],
-                    action,
-                    value,
-                    timeout=INVOKE_WAIT_S if handler else uia.TIMEOUT_S,
-                    hwnd=hwnd,
-                )
-            except uia.NoAnswer:
-                if not handler:
-                    raise
-                # the program is still in the control's handler, typically a dialog it opened
-                done = "sent; the program has not finished handling it (a dialog it opened may be waiting)"
-        elif not done and target.get("uia_index") is not None and can:
-            with desktop.background(hwnd):
-                done = _run_uia(
-                    hwnd, Mode="act", Index=target["uia_index"], ExpectName=target["_expect"],
-                    ExpectId=",".join(map(str, target.get("_runtime_id", []))),
-                    Do=action, Value=value,
-                )["done"]  # fmt: skip
-        if not done and target.get("native"):
-            with desktop.background(hwnd):
-                done = desktop.native_act(target, action, value)
+        try:
+            with presence.own_input():  # Windows works some controls with real input: winhand's own then
+                done = _act_in_place(hwnd, target, action, value)
+        except uia.Refused as exc:
+            if target.get("type") == "MenuItem" and not desktop.in_front(hwnd):
+                # CI run 48840103109: a classic menu of a window behind another is refused like this,
+                # and nothing is sent; in front, Windows opens and picks it with real input
+                raise desktop.BackgroundUnavailable(
+                    "BACKGROUND_UNAVAILABLE: Windows works a menu like this one with real input, which goes "
+                    f"to the window in front, and this window is not in front ({exc}); nothing was done: "
+                    f"{_public(target)}. window(action='focus') on it first (that waits for the person to be "
+                    "idle), then this again"
+                ) from exc
+            raise
     if not done and action in ("invoke", "toggle", "select"):
         # Until 2026-12-12 these went on to a real click, bringing the window to the front unasked:
         # an action that says it moves no mouse took the person's foreground and pointer.

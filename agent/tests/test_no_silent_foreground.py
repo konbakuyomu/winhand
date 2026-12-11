@@ -33,7 +33,7 @@ def clock(monkeypatch):
     monkeypatch.setattr(presence, "_wall", lambda: now[0])
     monkeypatch.setattr(presence, "_tick", lambda: int(now[0] * 1000) & 0xFFFFFFFF)
     monkeypatch.setattr(presence, "_ours", None)
-    monkeypatch.setattr(presence, "_dialogs", [])
+    monkeypatch.setattr(presence, "_spans", [])
     monkeypatch.setattr(presence, "_stopped", None)
     return now
 
@@ -99,6 +99,59 @@ async def test_the_window_tool_waits_for_the_person_without_a_target(monkeypatch
     assert done == {"matched": True, "asked": 30} and "give target" in needs["error"]
 
 
+def test_input_windows_sends_for_a_foreground_ui_action_is_not_the_persons(monkeypatch, clock):
+    """CI run 48840103109: Windows opens a classic menu with real input of its own. Taken for the
+    person's, it made the next action answer owner_active."""
+    monkeypatch.setattr(presence, "_show_border", lambda: None)
+    _typed(monkeypatch, clock, 30)
+    with presence.acting("ui expand"):  # the person was idle: it goes on
+        with presence.own_input():
+            clock[0] += 0.2
+            _typed(monkeypatch, clock, 0.1)  # Windows' input for the menu arrives during the step
+            clock[0] += 0.1
+    clock[0] += 0.3  # read back, replied; the next action comes at once
+    assert presence.owner_input_ago() is None
+    assert presence.before("ui invoke") == {}
+    clock[0] += 1.0
+    _typed(monkeypatch, clock, 0.2)  # this one is the person
+    assert presence.owner_input_ago() == pytest.approx(0.2)
+
+
+def test_input_during_a_background_action_stays_the_persons(monkeypatch, clock):
+    monkeypatch.setattr(presence, "_show_border", lambda: None)
+    for around in (lambda: presence.acting("ui invoke", background=True), contextlib.nullcontext):
+        _typed(monkeypatch, clock, 30)
+        with around(), presence.own_input():
+            clock[0] += 0.2
+            _typed(monkeypatch, clock, 0.1)  # the person typed in their own window meanwhile
+        assert presence.owner_input_ago() == pytest.approx(0.1), around
+        clock[0] += 100
+    # a foreground step inside a background action (steps: keys after a background invoke) did wait
+    with presence.acting("ui steps", background=True), presence.acting("ui step 2 expand"):
+        with presence.own_input():
+            clock[0] += 0.2
+            _typed(monkeypatch, clock, 0.1)
+    assert presence.owner_input_ago() is None
+
+
+def test_many_steps_do_not_forget_the_input_of_an_earlier_one(monkeypatch, clock):
+    """Kept by age, not by count: the menu's input is still winhand's after a dozen quiet steps."""
+    monkeypatch.setattr(presence, "_show_border", lambda: None)
+    _typed(monkeypatch, clock, 30)
+    with presence.acting("ui expand"), presence.own_input():
+        clock[0] += 0.1
+        _typed(monkeypatch, clock, 0.05)
+    for _ in range(12):
+        clock[0] += 0.2
+        with presence.acting("ui set_value"), presence.own_input():
+            clock[0] += 0.05
+    assert presence.owner_input_ago() is None  # 3 s after the menu's input, nothing since
+    clock[0] += 200
+    with presence.dialog():
+        clock[0] += 1
+    assert len(presence._spans) == 1  # the old spans went
+
+
 # ------------------------------------------------------------------ ui: no real click unasked
 
 
@@ -133,6 +186,40 @@ async def test_steps_stop_at_a_control_without_a_background_way(monkeypatch):
     assert [s["step"] for s in out["steps"]] == [1] and "step 1 failed" in out["stopped"]
     assert out["steps"][0]["error"].startswith("BACKGROUND_UNAVAILABLE: ")
     assert "no control pattern" in out["steps"][0]["error"]
+
+
+@pytest.mark.parametrize("in_front", [False, True])
+async def test_a_classic_menu_of_a_window_behind_says_why_it_was_refused(monkeypatch, in_front):
+    """CI run 48840103109: UI Automation refuses a classic menu of a window that is not in front
+    (and sends nothing); in front Windows works it with real input. The refusal says what to do."""
+    _fake_window(monkeypatch)
+    monkeypatch.setattr(td.desktop, "window_action", lambda *a, **k: pytest.fail("took the foreground"))
+    monkeypatch.setattr(td.desktop, "input_action", lambda *a, **k: pytest.fail("used the real mouse"))
+    monkeypatch.setattr(td.desktop, "in_front", lambda hwnd: in_front)
+    menu = _control("文件(F)", "MenuItem", patterns=["ExpandCollapse"])
+    button = _control("更多", "Button", patterns=["ExpandCollapse"])
+    monkeypatch.setattr(uia, "snapshot", _snapshot([menu, button]))
+
+    def refuse(*a, **k):
+        raise uia.explain(OSError(-2146233079, "invalid operation"))  # 0x80131509
+
+    monkeypatch.setattr(uia, "act", refuse)
+    async with Client(build_server(Config())) as client:
+
+        async def expand(name):
+            reply = await client.call_tool("ui", {"window": "app", "action": "expand", "name": name})
+            return reply.structured_content["error"]
+
+        on_menu, on_button = await expand("文件(F)"), await expand("更多")
+    plain = "UI Automation: the control refused this operation in its current state"
+    assert on_button == plain  # only menus are known to need the window in front
+    if in_front:
+        assert on_menu == plain
+    else:
+        assert on_menu.startswith(
+            "BACKGROUND_UNAVAILABLE: Windows works a menu like this one with real input"
+        )
+        assert "nothing was done" in on_menu and "window(action='focus')" in on_menu and plain in on_menu
 
 
 async def test_click_is_still_the_real_mouse(monkeypatch):

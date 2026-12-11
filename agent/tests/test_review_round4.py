@@ -285,7 +285,7 @@ def clock(monkeypatch):
     monkeypatch.setattr(presence, "_wall", lambda: now[0])
     monkeypatch.setattr(presence, "_tick", lambda: int(now[0] * 1000) & 0xFFFFFFFF)
     monkeypatch.setattr(presence, "_ours", None)
-    monkeypatch.setattr(presence, "_dialogs", [])
+    monkeypatch.setattr(presence, "_spans", [])
     monkeypatch.setattr(presence, "_stopped", None)
     return now
 

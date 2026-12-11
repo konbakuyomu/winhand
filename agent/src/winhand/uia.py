@@ -42,6 +42,10 @@ class Gone(desktop.DesktopError):
     """The control (or part of the tree being read) went away: the window changed meanwhile."""
 
 
+class Refused(desktop.DesktopError):
+    """UI Automation's "invalid operation": the control cannot do this in the state it is in."""
+
+
 # ------------------------------------------------------------------ worker
 
 
@@ -152,6 +156,8 @@ def explain(exc: Exception) -> desktop.DesktopError:
         return NoAnswer(NO_ANSWER)
     if code == 0x80040201:  # UIA_E_ELEMENTNOTAVAILABLE
         return Gone(f"UI Automation: {_HRESULTS[code]}")
+    if code == 0x80131509:  # UIA_E_INVALIDOPERATION
+        return Refused(f"UI Automation: {_HRESULTS[code]}")
     if code in _HRESULTS:
         return desktop.DesktopError(f"UI Automation: {_HRESULTS[code]}")
     return desktop.DesktopError(f"UI Automation failed: {type(exc).__name__}: {exc}")

@@ -16,7 +16,6 @@ import sys
 import textwrap
 import threading
 import time
-import warnings
 from pathlib import Path
 
 import pytest
@@ -833,93 +832,6 @@ async def test_ui_through_the_powershell_script_still_works(test_form, monkeypat
     assert done["verified"] is True, done
 
 
-def _diag_now() -> str:  # DIAG
-    """Last system input tick, the pointer, the window in front, and whether presence takes the input for the person's."""
-    import ctypes
-    from ctypes import wintypes
-
-    from winhand import desktop, presence
-
-    pt = wintypes.POINT()
-    desktop.user32.GetCursorPos(ctypes.byref(pt))
-    return (
-        f"[tick={presence._last_input_tick()} now={presence._tick()} cursor=({pt.x},{pt.y}) "
-        f"front={desktop.user32.GetForegroundWindow()} owner_ago={presence.owner_input_ago()}]"
-    )
-
-
-def _diag_reply(reply: dict) -> str:  # DIAG
-    return str({k: reply[k] for k in ("done", "error", "verified", "waited_for_owner_s") if k in reply})[:400]
-
-
-def _diag_direct(window: dict, action: str, **arguments) -> str:  # DIAG
-    """The action without the wait for the person: what the routes themselves do."""
-    from winhand.tools_desktop import _ui_act
-
-    try:
-        return _diag_reply(_ui_act(window, action, **arguments))
-    except Exception as exc:  # noqa: BLE001
-        return f"{type(exc).__name__}: {str(exc)[:300]}"
-
-
-def test_diag_classic_menu_of_a_window_behind(tmp_path, notepad_front):  # DIAG
-    """What Windows does for a classic menu of a window that is not in front: beside the person's
-    window, then under it."""
-    from winhand import desktop
-
-    script = tmp_path / "classic-behind.ps1"
-    form = _CLASSIC_FORM.replace("winhand-classic-test", "winhand-classic-behind").replace(
-        "TopMost = $true", "TopMost = $false"
-    )
-    script.write_text(form, encoding="utf-8-sig")
-    proc = subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)])
-    diag = []
-    try:
-        for _ in range(240):
-            try:
-                window = desktop.find_window("winhand-classic-behind")
-                break
-            except desktop.DesktopError:
-                time.sleep(0.25)
-        else:
-            pytest.fail("the classic form did not appear")
-        hwnd = window["hwnd"]
-        swp = 0x0010 | 0x0004  # SWP_NOACTIVATE | SWP_NOZORDER
-        for label, place in (("beside", (720, 60, 600, 400)), ("covering", (20, 20, 760, 520))):
-            desktop.user32.SetWindowPos(hwnd, None, 40, 40, 620, 380, swp)
-            desktop.user32.SetWindowPos(notepad_front, None, *place, swp)
-            diag.append(f"{label}: notepad in front {desktop._force_foreground(notepad_front)}")
-            time.sleep(5.5)  # past the idle time: every tick below is this test's
-            diag.append(
-                f"notepad={notepad_front} form={hwnd} z_form_above_notepad="
-                f"{_z_order().index(hwnd) < _z_order().index(notepad_front)} {_diag_now()}"
-            )
-            diag.append(
-                f"expand -> {_diag_direct(window, 'expand', name='文件(F)', control_type='MenuItem')} {_diag_now()}"
-            )
-            time.sleep(0.5)
-            diag.append(f"menus={desktop.menus_of(hwnd)} {_diag_now()}")
-            if desktop.menus_of(hwnd):
-                diag.append(
-                    f"invoke -> {_diag_direct(window, 'invoke', name='关于(A)', control_type='MenuItem')} {_diag_now()}"
-                )
-                time.sleep(0.5)
-                diag.append(
-                    f"title={desktop.find_window(hwnd)['title']!r} menus={desktop.menus_of(hwnd)} {_diag_now()}"
-                )
-            diag.append(
-                f"list select -> {_diag_direct(window, 'select', name='Disk', control_type='ListItem')} {_diag_now()}"
-            )
-            diag.append(
-                f"set_value -> {_diag_direct(window, 'set_value', control_type='Edit', value=label)} {_diag_now()}"
-            )
-            diag.append(f"button -> {_diag_direct(window, 'invoke', name='Start')} {_diag_now()}")
-    finally:
-        warnings.warn("DIAG behind: " + " | ".join(diag), stacklevel=1)
-        proc.kill()
-        proc.wait(timeout=10)
-
-
 # A classic Win32 menu (MainMenu makes a real HMENU), a list view, a text box, and a label that
 # changes 3 s after "Start" is pressed.
 _CLASSIC_FORM = r"""
@@ -970,7 +882,7 @@ def classic_form(tmp_path):
 async def test_native_ui_automation_reaches_classic_menus_and_lists(classic_form):
     from fastmcp import Client
 
-    from winhand import desktop
+    from winhand import desktop, presence
 
     async with Client(build_server(Config())) as client:
 
@@ -986,32 +898,80 @@ async def test_native_ui_automation_reaches_classic_menus_and_lists(classic_form
         rows = {e["name"]: e for e in found["elements"] if e["type"] == "ListItem"}
         assert {"CPU", "内存", "Disk"} <= rows.keys() and "SelectionItem" in rows["内存"]["patterns"]
 
-        diag = [f"start {_diag_now()}"]  # DIAG
+        # Windows opens and picks a classic menu with real input of its own (CI run 48840103109):
+        # that is not the person using the machine, so the next action neither waits nor is refused
         expanded = await ui(action="expand", name="文件(F)", control_type="MenuItem")
-        diag.append(f"expand -> {_diag_reply(expanded)} {_diag_now()}")  # DIAG
+        assert expanded.get("verified") is True, expanded
+        assert presence.owner_input_ago() is None
         opened = await ui(filter="关于")
         assert any(e["type"] == "MenuItem" and e["name"] == "关于(A)" for e in opened["elements"]), opened
-        item = next(e for e in opened["elements"] if e["name"] == "关于(A)")  # DIAG
-        diag.append(f"item patterns={item.get('patterns')} keys={sorted(item)}")  # DIAG
         invoked = await ui(action="invoke", name="关于(A)", control_type="MenuItem")
-        diag.append(f"invoke -> {_diag_reply(invoked)} {_diag_now()}")  # DIAG
-        if "error" in invoked:  # DIAG
-            diag.append(
-                f"direct invoke -> {_diag_direct(classic_form, 'invoke', name='关于(A)', control_type='MenuItem')} {_diag_now()}"
-            )  # DIAG
+        assert invoked.get("done") == "invoked" and "waited_for_owner_s" not in invoked, invoked
         time.sleep(0.5)
-        diag.append(f"title={desktop.find_window(classic_form['hwnd'])['title']!r}")  # DIAG
-        chosen = await ui(action="select", name="内存", control_type="ListItem")
-        diag.append(f"list select -> {_diag_reply(chosen)} {_diag_now()}")  # DIAG
-        if "error" in chosen:  # DIAG
-            diag.append(
-                f"direct list select -> {_diag_direct(classic_form, 'select', name='内存', control_type='ListItem')} {_diag_now()}"
-            )  # DIAG
-        warnings.warn("DIAG classic: " + " | ".join(diag), stacklevel=1)  # DIAG
-        assert "error" not in expanded, expanded
-        assert "error" not in invoked, invoked
         assert desktop.find_window(classic_form["hwnd"])["title"] == "winhand-classic-test about"
-        assert chosen["verified"] is True and chosen["element"]["selected"] is True, chosen
+
+        chosen = await ui(action="select", name="内存", control_type="ListItem")
+        assert chosen.get("verified") is True and chosen["element"]["selected"] is True, chosen
+        assert "waited_for_owner_s" not in chosen, chosen
+
+
+def test_a_classic_menu_needs_its_window_in_front_and_the_rest_sends_no_input(tmp_path, notepad_front):
+    """Epic 004 ticket 4, from CI run 48840103109. The person types in Notepad, a classic window is
+    beside it. Its list, text box and button are worked in the background: the system sees no
+    input at all and Notepad stays in front. Its menu is refused, nothing sent, with what to do; once
+    the window is brought forward the menu opens, and Windows' input for it is not "the person"."""
+    from winhand import desktop, presence
+    from winhand.tools_desktop import _ui_act
+
+    script = tmp_path / "classic-behind.ps1"
+    form = _CLASSIC_FORM.replace("winhand-classic-test", "winhand-classic-behind")
+    script.write_text(form.replace("TopMost = $true", "TopMost = $false"), encoding="utf-8-sig")
+    proc = subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)])
+    try:
+        for _ in range(240):
+            try:
+                window = desktop.find_window("winhand-classic-behind")
+                break
+            except desktop.DesktopError:
+                time.sleep(0.25)
+        else:
+            pytest.fail("the classic form did not appear")
+        hwnd = window["hwnd"]
+        quiet = 0x0010 | 0x0004  # SWP_NOACTIVATE | SWP_NOZORDER
+        desktop.user32.SetWindowPos(hwnd, None, 40, 40, 620, 380, quiet)
+        desktop.user32.SetWindowPos(notepad_front, None, 720, 60, 600, 400, quiet)
+        assert desktop._force_foreground(notepad_front)
+        time.sleep(0.3)
+        last_input = presence._last_input_tick()
+
+        def untouched(what):
+            assert desktop.user32.GetForegroundWindow() == notepad_front, f"{what} took the foreground"
+            assert presence._last_input_tick() == last_input, f"{what} sent real input"
+
+        for action, arguments, done in (
+            ("select", {"name": "Disk", "control_type": "ListItem"}, "selected"),
+            ("set_value", {"control_type": "Edit", "value": "behind"}, "value set"),
+            ("invoke", {"name": "Start"}, "invoked"),
+        ):
+            assert _ui_act(window, action, **arguments)["done"] == done
+            untouched(f"{action} in the background")
+        with pytest.raises(
+            desktop.BackgroundUnavailable, match="^BACKGROUND_UNAVAILABLE: Windows works a menu"
+        ):
+            _ui_act(window, "expand", name="文件(F)", control_type="MenuItem")
+        untouched("the refused menu")
+        assert not desktop.menus_of(hwnd)
+
+        desktop.window_action(hwnd, "focus")
+        with presence.acting("ui expand"):
+            opened = _ui_act(window, "expand", name="文件(F)", control_type="MenuItem")
+        assert opened["verified"] is True and desktop.menus_of(hwnd), opened
+        assert presence.owner_input_ago() is None  # whatever Windows sent for it was winhand's own
+        with presence.acting("ui collapse"):  # a process killed with its menu open upset the next test
+            assert _ui_act(window, "collapse", name="文件(F)", control_type="MenuItem")["verified"] is True
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
 
 
 async def test_msinfo32_menus_and_tree_are_visible():
@@ -1049,7 +1009,6 @@ async def test_msinfo32_menus_and_tree_are_visible():
                 )
             ).structured_content
             assert opened["verified"] is True and opened["element"]["expanded"] == "Expanded", opened
-            diag = [f"after expand {_diag_reply(opened)} {_diag_now()}"]  # DIAG
             closed = (
                 await client.call_tool(
                     "ui",
@@ -1061,11 +1020,7 @@ async def test_msinfo32_menus_and_tree_are_visible():
                     },
                 )
             ).structured_content
-            diag.append(f"collapse -> {_diag_reply(closed)} {_diag_now()}")  # DIAG
-            if "error" in closed:  # DIAG
-                diag.append(
-                    f"direct collapse -> {_diag_direct(window, 'collapse', name=menu, control_type='MenuItem')} {_diag_now()}"
-                )  # DIAG
+            assert closed.get("verified") is True, closed
             # a node of its (real Win32) tree view can be selected, and the read-back says so
             node = [e for e in snapshot["elements"] if e["type"] == "TreeItem" and e["name"]][1]["name"]
             chosen = (
@@ -1074,16 +1029,8 @@ async def test_msinfo32_menus_and_tree_are_visible():
                     {"window": "msinfo32.exe", "action": "select", "name": node, "control_type": "TreeItem"},
                 )
             ).structured_content
-            diag.append(f"tree select -> {_diag_reply(chosen)} {_diag_now()}")  # DIAG
-            if "error" in chosen:  # DIAG
-                time.sleep(5.5)  # DIAG: past the idle time, so the next line measures the action alone
-                diag.append(f"start2 {_diag_now()}")  # DIAG
-                diag.append(
-                    f"direct tree select -> {_diag_direct(window, 'select', name=node, control_type='TreeItem')} {_diag_now()}"
-                )  # DIAG
-            warnings.warn("DIAG msinfo32: " + " | ".join(diag), stacklevel=1)  # DIAG
-            assert "error" not in closed, closed
-            assert chosen["verified"] is True and chosen["element"]["selected"] is True, chosen
+            assert chosen.get("verified") is True and chosen["element"]["selected"] is True, chosen
+            assert "waited_for_owner_s" not in chosen, chosen  # the menu's input was not "the person"
     finally:
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
 
@@ -1105,16 +1052,7 @@ async def test_ocr_reads_and_clicks_text(test_form):
     from winhand import desktop, ocr
 
     found = _ocr_or_skip(ocr.find, "press  ME", window="winhand-ui-test")
-    if not found["matches"]:  # DIAG
-        time.sleep(1.5)
-        again = ocr.find("press  ME", window="winhand-ui-test")
-        read = ocr.read(window="winhand-ui-test")
-        seen = [(w["title"], w["process"], w["hwnd"]) for w in desktop.windows()]
-        pytest.fail(
-            f"first: {found}; 1.5 s later: {again}; read: {read}; windows: {seen}; "
-            f"front: {desktop.user32.GetForegroundWindow()}; {_diag_now()}"
-        )
-    assert found["matches"], str(found)
+    assert found["matches"], str(found)  # the whole reply: what OCR did read
     button = next(e for e in _uia_elements(test_form) if e["name"] == "Press me")
     left, top, width, height = button["rect"]
     x, y = found["matches"][0]["center"]

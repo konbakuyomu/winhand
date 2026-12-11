@@ -8,8 +8,9 @@ the middle of whatever the person at the machine is doing. Now:
   owner_active: the person is using the machine. The wait is short (2026-12-12: of 58 failed desktop
   calls in two weeks, 31 were a 10 s wait that ended this way, and 8 retries waited again); a caller
   that wants to wait for the person asks for it: wait_idle, window(action='wait', state='owner_idle').
-  Input winhand sent itself does not count, nor does the person answering one of winhand's own
-  dialogs (an approval, a secret, a file picker).
+  Input winhand sent itself does not count, nor does input Windows sent for one of its foreground
+  ui actions (own_input: classic menus), nor the person answering one of winhand's own dialogs (an
+  approval, a secret, a file picker).
 - A ui action in the background does not wait (Epic 004, 2026-11-25): it runs under
   desktop.BackgroundGuard, takes no foreground and sends no input, so it cannot land in the middle of
   what the person types. Background means the window in front is not the target or one of its
@@ -54,7 +55,9 @@ POLL_S = 0.25
 
 _lock = threading.Lock()
 _ours: int | None = None  # tick when winhand last sent input
-_dialogs: list[tuple[int, int]] = []  # (opened, closed) ticks of winhand's own dialogs lately
+# (from, to) ticks of the latest spans whose input was not the person using the machine: winhand's
+# own dialogs, and steps for which Windows sent input on winhand's behalf (own_input)
+_spans: list[tuple[int, int]] = []
 _stopped: float | None = None  # time.monotonic() of the stop keys
 _active = 0  # desktop actions running now
 _quiet_since = 0.0
@@ -126,6 +129,14 @@ def note_sent() -> None:
         _ours = _tick()
 
 
+def _span(opened: int) -> None:
+    """Input from `opened` until now was not the person using the machine. Spans older than the
+    longest idle time (60 s) can no longer explain the latest input and are dropped."""
+    now = _tick()
+    with _lock:
+        _spans[:] = [s for s in _spans if _diff(now, s[1]) <= 61_000][-63:] + [(opened, now)]
+
+
 @contextlib.contextmanager
 def dialog() -> Iterator[None]:
     """Around one of winhand's own dialogs: the person's clicks and typing in it are not them
@@ -134,9 +145,25 @@ def dialog() -> Iterator[None]:
     try:
         yield
     finally:
-        with _lock:
-            _dialogs.append((opened, _tick()))
-            del _dialogs[:-4]
+        _span(opened)
+
+
+@contextlib.contextmanager
+def own_input() -> Iterator[None]:
+    """Around the step of a ui action that works the control. For some controls Windows sends real
+    input itself: it opens, closes and picks the items of a classic Win32 menu that way (CI run
+    48840103109, 2026-12-12: the system's last-input time moved at each of the three, and at no list,
+    tree, text box or button action). That input counted as the person's, so the next action waited
+    for them: 5 s while the wait was 10 s, owner_active since it is 2 s. Input that arrives during
+    the step is winhand's own, as after note_sent, but only inside an action that waited for the
+    person first (acting, not background): a background action sends none, and what arrives during
+    one is theirs."""
+    opened = _tick()
+    try:
+        yield
+    finally:
+        if getattr(_local, "waited", False):
+            _span(opened)
 
 
 def owner_input_ago(idle_s: float = IDLE_S) -> float | None:
@@ -149,10 +176,10 @@ def owner_input_ago(idle_s: float = IDLE_S) -> float | None:
     if ago >= idle_s * 1000:
         return None
     with _lock:
-        ours, dialogs = _ours, list(_dialogs)
+        ours, spans = _ours, list(_spans)
     if ours is not None and -50 <= _diff(last, ours) <= OURS_MS:
         return None
-    for opened, closed in dialogs:
+    for opened, closed in spans:
         if _diff(last, opened) >= -50 and _diff(last, closed) <= OURS_MS:
             return None
     return ago / 1000

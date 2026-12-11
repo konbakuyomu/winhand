@@ -124,7 +124,7 @@ winhand 把这些都当作**会话**，用同一套模型管理：
 ### 你在用电脑时，AI 让开
 
 - **让路**：你动了鼠标或键盘后的 5 秒内，要用真键鼠或要切前台的操作（`input`、`ui` 的 `click`、`steps` 里的按键和打字、`ocr` 的点击、`window` 的切前台、还原、最大化、关闭）最多等 2 秒；你还在用，就回 `owner_active` 告诉 AI “这人正在用电脑”，什么也不做。AI 想等你停手，要自己再发一次 `window(action="wait", state="owner_idle")`。WinHand 自己发出的输入不算；你在 WinHand 的弹窗里点按钮、输入密钥也不算。
-- **后台动作不用让路**：你在别的窗口里工作时，`ui` 的控件动作（`invoke`、`toggle`、`select`、`set_value`、展开、折叠）和 `window` 的移动、最小化照常进行，不切前台，不动鼠标。同一个程序的另一个窗口也算别的窗口。控件没有后台的办法时，回 `BACKGROUND_UNAVAILABLE`，什么也不做；AI 要真点击得明确改用 `click`，那一步按上一条让路。
+- **后台动作不用让路**：你在别的窗口里工作时，`ui` 的控件动作（`invoke`、`toggle`、`select`、`set_value`、展开、折叠）和 `window` 的移动、最小化照常进行，不切前台，不动鼠标。同一个程序的另一个窗口也算别的窗口。控件没有后台的办法时，回 `BACKGROUND_UNAVAILABLE`，什么也不做；AI 要真点击得明确改用 `click`，那一步按上一条让路。经典菜单栏（记事本那种老式菜单）是个例外：Windows 自己用真实输入去展开和点选它，所以它的窗口不在前台时一样回 `BACKGROUND_UNAVAILABLE`，AI 得先用 `window` 把窗口切到前台（这一步让路）；窗口在前台时，Windows 为菜单发的输入算 WinHand 自己的，不会被当成你在用电脑。
 - **急停**：按 **Ctrl+Alt+Shift+Backspace**，AI 的桌面操作在接下来 1 分钟里一律拒绝，回复里说明是你按的。`ui(steps=[...])` 做到一半时，也从下一步起停下。急停键在 WinHand 启动时就注册好；按下的时间记在 `~/.winhand/desktop-stopped`，所以电脑上同时跑着的几个 WinHand 进程（比如本机 Claude Code 用的 stdio）都会停。
 - **边框**：AI 操作桌面时，屏幕四周有一圈细细的橙色边框，最后一个动作之后 2 秒消失。截图里看不到它。Windows 10 2004 以前的系统没法把它排除在截图之外，就不显示。
 - **设置**：`config.toml` 里
