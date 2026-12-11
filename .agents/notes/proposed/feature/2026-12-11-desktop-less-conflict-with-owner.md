@@ -35,7 +35,7 @@ Status: proposed
    - 主人在用时两秒内回 `owner_active`，不干等 10 秒；要等由调用方另行请求。
    - `_force_foreground`：假 Alt 换成带 winhand 标记的 `VK_NONAME`；150 毫秒后的二次强切之前复核前台是否被主人改过，改过就不切。
    - 实测被完全挡住的 Obsidian 上做 `ui` 动作会不会抢焦点。会，就照 CUA 的 `HiddenChromiumGuard` 补一招：把同一进程里隐藏的 Chromium 辅助窗也临时禁用，只禁隐藏的。现在的守卫只管顶层窗（`desktop.py:673-704`）。
-     - **12-12 实测的结果：** 会抢（完全被挡 14/14，最小化 6/6），照 CUA 的办法补了也拦不住，锁前台也拦不住。改成：这类窗口看不见时如实回 `BACKGROUND_UNAVAILABLE`，要先切前台或改用程序的命令行；同时查出 `ui focus` 本身就会把窗口带到前台，改成前台动作。数据和四种没拦住的办法在票 004 的执行记录里。
+     - **12-12 实测的结果：** 会抢（完全被挡 16/16，最小化 8/8；露出一部分或在旁边 0/8），照 CUA 的办法补了也拦不住，锁前台也拦不住。改成：这类窗口看不见时如实回 `BACKGROUND_UNAVAILABLE`，要先切前台或改用程序的命令行；同时查出 `ui focus` 本身就会把窗口带到前台，改成前台动作。数据和四种没拦住的办法在票 004 的执行记录里。
    - `window`：`move` 和 `minimize` 对普通后台窗不再让路（和主人窗口没有拥有关系、不是置顶窗）；`restore`、`maximize` 逐个实测通过再放；`close` 照旧让路，因为 `WM_CLOSE` 可能弹出保存框。这一条改的是 11-25 定下的规则（Epic 004 规格「照旧让路的」一条）。
 2. **Obsidian 改走官方命令行（1 天）。**
    - Obsidian 1.12.7 起有官方命令行，主人电脑上的 1.15.1 带着（`Obsidian.com`）：`command id=`、`eval`、`dev:dom`、`dev:screenshot`、`dev:cdp`。要验「快捷键绑定生效」就用 `dev:cdp` 发按键，再读回 DOM 或截图。
