@@ -44,21 +44,58 @@ def test_a_background_action_goes_on_while_the_person_types(monkeypatch, clock):
         assert said["waited_for_owner_s"] == pytest.approx(presence.IDLE_S - 4.0, abs=0.3)
 
 
-def test_a_foreground_step_inside_a_background_action_waits_once(monkeypatch, clock):
+def test_every_foreground_step_inside_an_action_gives_way_again(monkeypatch, clock):
+    """Until 2026-12-12 a chain of nested actions waited once: the click after the window had been
+    brought forward went on although the person had typed in between (the control is looked for and
+    the person may be asked to approve between the two, which takes up to 40 s)."""
     _person_typed(monkeypatch, clock, 4.0)
     with presence.acting("ui invoke", background=True) as outer:
         assert outer == {}
         with presence.acting("window focus") as focus:  # keys or text in steps bring the window forward
             assert focus["waited_for_owner_s"] == pytest.approx(presence.IDLE_S - 4.0, abs=0.3)
-            _person_typed(monkeypatch, clock, 0.5)
             with presence.acting("input click") as click:
-                assert click == {}  # this chain has waited already
+                assert click == {}  # nobody touched anything since: checked, no second wait
+            _person_typed(monkeypatch, clock, 0.5)  # they came back before the click went out
+            began = clock[0]
+            with pytest.raises(desktop.OwnerBusy, match="owner_active.*input click"):
+                with presence.acting("input click"):
+                    pass
+            assert clock[0] - began == pytest.approx(presence.WAIT_S, abs=0.3)
         _person_typed(monkeypatch, clock, 4.0)
         with presence.acting("window focus") as again:  # a second foreground step waits again
             assert "waited_for_owner_s" in again
+            with presence.acting("ui set_value", background=True) as inner:
+                assert inner == {}  # a background step inside waits for nobody
     _person_typed(monkeypatch, clock, 4.0)
     with presence.acting("input click") as fresh:  # nesting state does not leak out
         assert "waited_for_owner_s" in fresh
+
+
+def test_the_stop_keys_end_a_nested_foreground_step(monkeypatch, clock):
+    """The stop keys pressed while an action looked for its control: the step that would bring the
+    window forward is refused (it went on until 2026-12-12)."""
+    monkeypatch.setattr(presence, "_last_input_tick", lambda: None)
+    with presence.acting("ui click"):
+        presence.stop_pressed()
+        with pytest.raises(desktop.OwnerStopped, match="Ctrl\\+Alt\\+Shift\\+Backspace"):
+            with presence.acting("window focus"):
+                pass
+    presence.resume()
+
+
+def test_again_checks_the_person_only_in_an_action_that_waited(monkeypatch, clock):
+    _person_typed(monkeypatch, clock, 10.0)
+    with presence.acting("ui set_value"):  # the window is in front: a foreground action
+        presence.again("ui set_value")  # nobody there: goes on
+        _person_typed(monkeypatch, clock, 0.5)  # they typed while the control was looked for
+        with pytest.raises(desktop.OwnerBusy, match="owner_active"):
+            presence.again("ui set_value")
+    with presence.acting("ui invoke", background=True):
+        presence.again("ui invoke")  # a background action lands in nothing of theirs
+        presence.stop_pressed()
+        with pytest.raises(desktop.OwnerStopped):
+            presence.again("ui invoke")  # the stop keys hold for it too
+    presence.resume()
 
 
 def test_the_stop_keys_refuse_background_actions_too(monkeypatch, clock):

@@ -147,7 +147,7 @@ def test_minimized_off_screen_and_unknown_windows(monkeypatch):
     assert desktop.out_of_sight(7) == "covered"
     _desk(monkeypatch, [(5, (0, 0, 1000, 800), {}), (7, (0, 0, 600, 700), {})])
     desktop.user32.windows = desktop.user32.windows[:1]  # not among the top-level windows
-    assert desktop.out_of_sight(7) is None
+    assert desktop.out_of_sight(7) == "unknown"  # not "some of it is in sight" (None until 2026-12-12)
     monkeypatch.setattr(desktop, "IS_WINDOWS", False)
     assert desktop.out_of_sight(7) is None
 
@@ -240,9 +240,16 @@ async def test_focus_brings_the_window_forward_first_and_says_so(monkeypatch, be
     _fake_window(monkeypatch)
     monkeypatch.setattr(uia, "snapshot", _snapshot([_control("姓名", "Edit", patterns=["Value"])]))
     monkeypatch.setattr(uia, "refresh", lambda e: None)
-    monkeypatch.setattr(td.desktop, "in_front", lambda hwnd: not behind)
+    front = [not behind]
+    monkeypatch.setattr(td.desktop, "in_front", lambda hwnd: front[0])
     order = []
-    monkeypatch.setattr(td.desktop, "window_action", lambda *a, **k: order.append(("window", *a)) or {})
+
+    def window_action(*a, **k):
+        order.append(("window", *a))
+        front[0] = True
+        return {}
+
+    monkeypatch.setattr(td.desktop, "window_action", window_action)
     monkeypatch.setattr(
         uia, "act", lambda element, verb, *a, **k: order.append((verb, k.get("hwnd"))) or "focused"
     )

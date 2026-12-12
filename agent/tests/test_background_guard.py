@@ -60,6 +60,7 @@ def user32(monkeypatch):
     monkeypatch.setattr(desktop, "user32", fake, raising=False)
     monkeypatch.setattr(desktop, "IS_WINDOWS", True)
     monkeypatch.setattr(desktop, "_on_current_desktop", lambda hwnd: hwnd == 22)
+    monkeypatch.setattr(desktop, "_held", {})
     return fake
 
 
@@ -91,6 +92,34 @@ def test_already_disabled_window_stays_disabled(user32):
         assert user32.disabled
     assert user32.disabled
     assert [c for c in user32.calls if c[0] == "enabled"] == [("enabled", False), ("enabled", False)]
+
+
+@pytest.mark.parametrize("first_ends_first", [True, False])
+def test_overlapping_guards_leave_the_window_as_it_was(user32, first_ends_first):
+    """Two actions on one Chromium window: the second begins while the first still waits for the
+    program's answer (its guard stays up to uia.GUARD_CAP_S). Each for itself (until 2026-12-12) the
+    second took the "disabled" it found for the window's own state; when the first ended before it,
+    the window was enabled in the middle of the second action and left disabled for good at its end."""
+    user32.class_name = "Chrome_WidgetWin_1"
+    first, second = desktop.BackgroundGuard(11), desktop.BackgroundGuard(11)
+    first.apply()
+    second.apply()
+    early, late = (first, second) if first_ends_first else (second, first)
+    early.release()
+    assert user32.disabled and user32.style & desktop.WS_EX_NOACTIVATE  # the other action is still guarded
+    early.release()  # released twice (the timer and the answer): counted once
+    assert user32.disabled
+    late.release()
+    assert not user32.disabled and user32.style == 0x100
+    assert [c for c in user32.calls if c[0] == "enabled"] == [("enabled", False), ("enabled", True)]
+    with desktop.background(11):  # and the next action finds it enabled, and guards it afresh
+        assert user32.disabled
+    assert not user32.disabled and user32.style == 0x100
+
+
+def test_a_guard_that_was_never_put_on_takes_nothing_off(user32):
+    desktop.BackgroundGuard(11).release()
+    assert user32.calls == []
 
 
 def test_existing_noactivate_is_not_removed(user32):

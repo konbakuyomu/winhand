@@ -486,6 +486,7 @@ def test_window_actions_ask_first_and_listing_does_not(monkeypatch):
     monkeypatch.setattr(desktop, "desktop_state", lambda: "ok")
     monkeypatch.setattr(desktop, "find_window", lambda _: {"hwnd": 5, "title": "x", "process": "x.exe"})
     monkeypatch.setattr(desktop, "_force_foreground", lambda hwnd: pytest.fail("the window was focused"))
+    monkeypatch.setattr(desktop, "quiet_window_action", lambda w, action: False)  # each gives way first
     asked = []
 
     def refuse(hwnd, what):

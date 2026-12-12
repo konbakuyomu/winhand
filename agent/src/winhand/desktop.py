@@ -372,15 +372,13 @@ def root_window_at(x: int, y: int) -> int:
     return int(user32.GetAncestor(hwnd, 2) or 0) if hwnd else 0  # GA_ROOT
 
 
-def pid_at(x: int, y: int) -> int:
-    """The process whose window is at a screen point (0 when none): its main window, or a menu
-    or popup of it."""
-    hwnd = root_window_at(x, y)
-    if not hwnd:
-        return 0
-    pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    return pid.value
+def belongs_at(x: int, y: int, top: int) -> bool:
+    """Whether the window at a screen point is top-level window `top` or one of its open menus and
+    popups (menus_of): the windows its controls live in, where a real click meant for one of them may
+    land. The same process is not enough (compared until 2026-12-12): another window of the program
+    may lie there."""
+    at = root_window_at(x, y)
+    return bool(at) and (at == top or at in menus_of(top))
 
 
 # ------------------------------------------------------- who may be operated
@@ -674,10 +672,34 @@ def _on_current_desktop(hwnd) -> bool:
         return True
 
 
+class _Held:
+    """What the guards on one top-level window share: how many there are, and what the first one
+    changed (WS_EX_NOACTIVATE added; whether the window was disabled before, None when untouched)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.count, self.added, self.disabled = 0, False, None
+
+
+# top-level window -> what its guards share. Kept for the life of the process: taking an entry out
+# while another thread is about to use it is the race this is here to end, and it is a few numbers.
+_held: dict[int, _Held] = {}
+_held_lock = threading.Lock()
+
+
 class BackgroundGuard:
+    """While a control of a window behind the person's is worked: the window cannot be activated
+    (WS_EX_NOACTIVATE) and, for the hosts that take the foreground on their own (XAML, Chromium), is
+    disabled. Guards on one window overlap (an action still waiting for the program's answer keeps
+    its guard up to uia.GUARD_CAP_S while the next one begins): the first puts the changes on, the
+    last takes them off. Each for itself until 2026-12-12, the second took the "disabled" it found
+    for the window's own state; when the first then ended before it, the window was enabled in the
+    middle of the second action and left disabled for good at its end."""
+
     def __init__(self, hwnd):
         self.hwnd, self.host = hwnd, "win32"
-        self.added, self.disabled, self.released = False, None, False
+        self.held: _Held | None = None
+        self.released = False
         self.lock = threading.Lock()
 
     def apply(self):
@@ -685,26 +707,39 @@ class BackgroundGuard:
             return
         self.top = user32.GetAncestor(self.hwnd, 2) or self.hwnd
         self.host = host_kind(_class(self.top))
-        if _on_current_desktop(self.top):
-            style = user32.GetWindowLongPtrW(self.top, GWL_EXSTYLE)
-            if not style & WS_EX_NOACTIVATE:
-                user32.SetWindowLongPtrW(self.top, GWL_EXSTYLE, style | WS_EX_NOACTIVATE)
-                self.added = bool(user32.GetWindowLongPtrW(self.top, GWL_EXSTYLE) & WS_EX_NOACTIVATE)
-        if self.host in ("xaml", "chromium"):
-            self.disabled = bool(user32.EnableWindow(self.top, False))
+        key = int(getattr(self.top, "value", self.top) or 0)
+        with _held_lock:
+            held = self.held = _held.setdefault(key, _Held())
+        with held.lock:
+            held.count += 1
+            if held.count > 1:
+                return  # another action's guard is on the window: it stays as that one made it
+            held.added, held.disabled = False, None
+            if _on_current_desktop(self.top):
+                style = user32.GetWindowLongPtrW(self.top, GWL_EXSTYLE)
+                if not style & WS_EX_NOACTIVATE:
+                    user32.SetWindowLongPtrW(self.top, GWL_EXSTYLE, style | WS_EX_NOACTIVATE)
+                    held.added = bool(user32.GetWindowLongPtrW(self.top, GWL_EXSTYLE) & WS_EX_NOACTIVATE)
+            if self.host in ("xaml", "chromium"):
+                held.disabled = bool(user32.EnableWindow(self.top, False))
 
     def release(self):
         if not IS_WINDOWS:
             return
         with self.lock:
-            if self.released:
+            if self.released or self.held is None:
                 return
             self.released = True
-            if self.added:
+        held = self.held
+        with held.lock:
+            held.count -= 1
+            if held.count:
+                return  # the last guard on the window puts it back
+            if held.added:
                 style = user32.GetWindowLongPtrW(self.top, GWL_EXSTYLE)
                 user32.SetWindowLongPtrW(self.top, GWL_EXSTYLE, style & ~WS_EX_NOACTIVATE)
-            if self.disabled is not None:
-                user32.EnableWindow(self.top, not self.disabled)
+            if held.disabled is not None:
+                user32.EnableWindow(self.top, not held.disabled)
 
 
 def background_ok(w: dict) -> bool:
@@ -729,17 +764,38 @@ def quiet_window_action(w: dict, action: str) -> bool:
     (_window_act), and w stays behind theirs. Only an ordinary window behind the person's: not the
     one in front nor of its owner chain, not topmost (it would lie over theirs wherever it goes), and
     for a move not minimized or maximized (that restores it first; restore, maximize and close still
-    wait: close may open a save dialog in front)."""
+    wait: close may open a save dialog in front) and below theirs in z-order: a window that is not
+    topmost can still lie above the one in front (shown without being activated), and moved it
+    keeps that place (SWP_NOZORDER) and would cover theirs."""
     if not IS_WINDOWS or action not in ("move", "minimize"):
         return False
     hwnd = w["hwnd"]
-    front = user32.GetForegroundWindow()
+    front = int(user32.GetForegroundWindow() or 0)
     if front and root_owner(front) == root_owner(hwnd):
         return False
     if user32.GetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE) & WS_EX_TOPMOST:
         return False
+    if action == "minimize":
+        return True
     handle = wintypes.HWND(hwnd)
-    return action == "minimize" or not (user32.IsIconic(handle) or user32.IsZoomed(handle))
+    if user32.IsIconic(handle) or user32.IsZoomed(handle):
+        return False
+    return not front or _below(hwnd, front)
+
+
+def _below(hwnd: int, other: int) -> bool:
+    """Whether top-level window hwnd lies below `other` in z-order. False when neither is found
+    among the top-level windows: unknown is not below."""
+    first: list[int] = []
+
+    def each(found, _):
+        if int(found or 0) in (hwnd, other):
+            first.append(int(found))
+            return False
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(each), 0)  # front to back
+    return bool(first) and first[0] == other
 
 
 def root_owner(hwnd: int) -> int:
@@ -804,12 +860,14 @@ def _cover_of(hwnd) -> tuple[int, int, int, int] | None:
 
 def out_of_sight(hwnd: int) -> str | None:
     """Whether nothing of this top-level window can be seen: "minimized", "covered" (the windows
-    above it lie over all of it that is on the screen) or None. Judged as Chromium judges its own
-    windows (ui/aura/native_window_occlusion_tracker_win.cc and gfx::IsWindowVisibleAndFullyOpaque,
-    read 2026-12-12): the windows above it in z-order count with their whole rectangle unless they
-    are hidden, minimized, cloaked, click-through or translucent. Chromium leaves out a few more
-    (tool windows, other programs' popups, windows with a shaped region); they count here, so that
-    this says covered rather once too often than once too rarely."""
+    above it lie over all of it that is on the screen), "unknown" (it has no rectangle or is not
+    among the top-level windows: closed meanwhile?) or None: some of it is in sight. Judged as
+    Chromium judges its own windows (ui/aura/native_window_occlusion_tracker_win.cc and
+    gfx::IsWindowVisibleAndFullyOpaque, read 2026-12-12): the windows above it in z-order count
+    with their whole rectangle unless they are hidden, minimized, cloaked, click-through or
+    translucent. Chromium leaves out a few more (tool windows, other programs' popups, windows with
+    a shaped region); they count here, so that this says covered rather once too often than once
+    too rarely."""
     if not IS_WINDOWS:
         return None
     _dpi_aware()
@@ -818,7 +876,7 @@ def out_of_sight(hwnd: int) -> str | None:
         return "minimized"
     r = RECT()
     if not user32.GetWindowRect(top, ctypes.byref(r)):
-        return None
+        return "unknown"
     left, upper = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)  # SM_XVIRTUALSCREEN, Y
     right, lower = left + user32.GetSystemMetrics(78), upper + user32.GetSystemMetrics(79)
     covers: list[tuple[int, int, int, int]] = []
@@ -835,7 +893,7 @@ def out_of_sight(hwnd: int) -> str | None:
 
     user32.EnumWindows(WNDENUMPROC(each), 0)  # front to back
     if not reached:
-        return None
+        return "unknown"
     seen = _uncovered(
         (max(r.left, left), max(r.top, upper), min(r.right, right), min(r.bottom, lower)), covers
     )
@@ -982,11 +1040,19 @@ def _approval_of(hwnd, pid: int, process: str, kind: str) -> str | None:
 
 def menus_of(top: int) -> list[int]:
     """Open menus and caption-less popups of a window that live in their own top-level windows:
-    Win32 menus (#32768) of its process, and popups it owns (drop-downs), but no tooltips."""
+    Win32 menus (#32768) of its process, and popups it owns (drop-downs), but no tooltips. A menu
+    counts when its owner chain leads to this window, or while this window (or a dialog of it) is the
+    one in front: programs open menus from hidden helper windows too (Delphi), and a menu is open in
+    the window someone works in. Any menu of the process until 2026-12-12: since a window behind
+    another of its own program is worked in the background (background_ok), that handed it the menu
+    the person has open in the other one."""
     if not IS_WINDOWS:
         return []
     owner_pid = wintypes.DWORD()
     user32.GetWindowThreadProcessId(wintypes.HWND(top), ctypes.byref(owner_pid))
+    root = root_owner(top)
+    front = user32.GetForegroundWindow()
+    in_front = bool(front) and root_owner(front) == root
     found: list[int] = []
 
     def callback(hwnd, _):
@@ -999,7 +1065,10 @@ def menus_of(top: int) -> list[int]:
         kind = _class(hwnd)
         caption = user32.GetWindowLongW(hwnd, -16) & 0x00C00000 == 0x00C00000  # WS_CAPTION
         owned = user32.GetWindow(hwnd, 4) == top  # GW_OWNER
-        if kind == "#32768" or (owned and not caption and kind != "tooltips_class32"):
+        if kind == "#32768":
+            if in_front or root_owner(int(hwnd)) == root:
+                found.append(int(hwnd))
+        elif owned and not caption and kind != "tooltips_class32":
             found.append(int(hwnd))
         return True
 
@@ -1074,8 +1143,9 @@ def _unlock_foreground() -> None:
     for event, flags in zip(events, (0, 0x0002), strict=True):  # down, KEYEVENTF_KEYUP
         event.type = 1
         event.u.ki = KEYBDINPUT(VK_NONAME, 0, flags, 0, presence.TAG)
-    user32.SendInput(2, events, ctypes.sizeof(INPUT))
-    presence.note_sent()
+    sent = user32.SendInput(2, events, ctypes.sizeof(INPUT))
+    if sent:  # 0: Windows blocked it (an elevated window is in front)
+        presence.note_sent()  # only what went out makes the next input seen winhand's own
 
 
 def _force_foreground(hwnd) -> bool:
@@ -1112,7 +1182,12 @@ def _force_foreground(hwnd) -> bool:
         for thread in threads:
             user32.AttachThreadInput(me, thread, False)
     time.sleep(0.15)
-    now = user32.GetForegroundWindow()
+    # While one window hands over to another Windows reports none in front (GetForegroundWindow's
+    # documentation): that moment is waited out, or the window the person is switching to would
+    # pass for "nobody in front". Still none after it: nobody holds the foreground.
+    settled = time.monotonic() + 0.3
+    while not (now := user32.GetForegroundWindow()) and time.monotonic() < settled:
+        time.sleep(0.03)
     if now == target:
         return True
     if now and now != was and root_owner(now) != root_owner(target):
@@ -1120,7 +1195,7 @@ def _force_foreground(hwnd) -> bool:
         # these 150 ms. Forcing the target forward now would take the window they just chose.
         raise OwnerBusy(
             "owner_active: another window came to the front while this one was being brought forward "
-            "(the person switched to it?); it was left there and nothing was sent"
+            "(the person switched to it?); it was left in front, and nothing was clicked or typed"
         )
     user32.SwitchToThisWindow(hwnd, True)
     time.sleep(0.2)
@@ -1148,14 +1223,17 @@ def window_action(
     _require_windows()
     w = find_window(selector)
     hwnd = wintypes.HWND(w["hwnd"])
-    if action in _WINDOW_ACTIONS:
-        if action == "focus":
-            require_desktop()
-        require_operable(hwnd, _WINDOW_ACTIONS[action])
+    if action == "focus":
+        require_desktop()
     from . import presence
 
-    # moving or minimizing a window behind the person's waits for nobody; the rest gives way
+    # moving or minimizing a window behind the person's waits for nobody; the rest gives way, and
+    # before the person is asked to allow the program: a dialog is not put before someone who is
+    # typing (it was until 2026-12-12, for up to 40 s, and only then came owner_active)
     with presence.acting(f"window {action}", background=quiet_window_action(w, action)):
+        if action in _WINDOW_ACTIONS:
+            require_operable(hwnd, _WINDOW_ACTIONS[action])
+            presence.again(f"window {action}")  # they may have come back while they were asked
         return _window_act(w, hwnd, action, left, top, width, height)
 
 
@@ -1394,7 +1472,7 @@ def require_capture(w: dict) -> None:
     10 minutes the person at the machine allowed; otherwise they are asked first."""
     from . import approvals
 
-    if w["process"].lower() not in approvals.PROTECTED_EXES:
+    if (w.get("process") or "").lower() not in approvals.PROTECTED_EXES:
         return
     app = app_of(w["hwnd"])
     if approvals.status(app.exe, app.console) == "ask":
@@ -1927,7 +2005,8 @@ def _send(*events) -> None:
 
     array = (INPUT * len(events))(*events)
     sent = user32.SendInput(len(events), array, ctypes.sizeof(INPUT))
-    presence.note_sent()  # the input seen next is winhand's own, not the person's
+    if sent:
+        presence.note_sent()  # the input seen next is winhand's own, not the person's
     if sent != len(events):
         raise DesktopError(
             "Windows blocked the input: the screen may be locked, a UAC prompt may be showing, "

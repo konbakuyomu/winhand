@@ -24,7 +24,7 @@ def _fake_window(monkeypatch, **extra):
     monkeypatch.setattr(td.desktop, "native_controls", lambda hwnd: [])
     monkeypatch.setattr(td.desktop, "refuse_own", lambda hwnd: {})
     monkeypatch.setattr(td.desktop, "require_operable", lambda hwnd, what: None)
-    monkeypatch.setattr(td.desktop, "pid_at", lambda x, y: window["pid"])
+    monkeypatch.setattr(td.desktop, "belongs_at", lambda x, y, top: top == window["hwnd"])
     monkeypatch.setattr(td.desktop, "windows", lambda: [window])
     td._refs.clear()
     return window

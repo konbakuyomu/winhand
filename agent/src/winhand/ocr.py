@@ -20,7 +20,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import approvals, desktop, winenv
+from . import approvals, desktop, presence, winenv
 
 SCRIPT = Path(__file__).parent / "scripts" / "ocr.ps1"
 UPSCALE_UP_TO = 4000  # long side up to which a twice-as-large copy is read too
@@ -358,13 +358,20 @@ def act(
     x, y = matches[index]["center"]
     if target is not None:
         if action != "move":  # clicking operates the program: its approval first, then to the front
-            desktop.require_operable(target["hwnd"], f"按文字点击「{text}」")
-            try:
-                desktop.window_action(target["hwnd"], "focus")
-            except (desktop.DesktopUnavailable, approvals.NotOperable):
-                raise
-            except desktop.DesktopError:
-                pass  # it may be in front anyway; checked below
+            # gives way before the person is asked: no dialog put before someone who is typing
+            with presence.acting(f"ocr {action}"):
+                desktop.require_operable(target["hwnd"], f"按文字点击「{text}」")
+                try:
+                    desktop.window_action(target["hwnd"], "focus")
+                except (
+                    desktop.DesktopUnavailable,
+                    desktop.OwnerBusy,
+                    desktop.OwnerStopped,
+                    approvals.NotOperable,
+                ):
+                    raise  # the person is using the machine, stopped the AI or refused: no click either
+                except desktop.DesktopError:
+                    pass  # it may be in front anyway; checked below
         if desktop.root_window_at(x, y) != target["hwnd"]:
             raise OcrError(
                 "another window covers that spot of the window; bring it to the front (window action=focus) "

@@ -943,6 +943,7 @@ def test_a_classic_menu_needs_its_window_in_front_and_the_rest_sends_no_input(tm
         assert desktop._force_foreground(notepad_front)
         time.sleep(0.3)
         last_input = presence._last_input_tick()
+        assert last_input is not None  # or "no input since" below would compare nothing with nothing
 
         def untouched(what):
             assert desktop.user32.GetForegroundWindow() == notepad_front, f"{what} took the foreground"
@@ -953,10 +954,11 @@ def test_a_classic_menu_needs_its_window_in_front_and_the_rest_sends_no_input(tm
             ("set_value", {"control_type": "Edit", "value": "behind"}, "value set"),
             ("invoke", {"name": "Start"}, "invoked"),
         ):
-            assert _ui_act(window, action, **arguments)["done"] == done
+            result = _ui_act(window, action, **arguments)
+            assert result["done"] == done and result.get("verified") is not False, result  # read back
             untouched(f"{action} in the background")
         with pytest.raises(
-            desktop.BackgroundUnavailable, match="^BACKGROUND_UNAVAILABLE: Windows works a menu"
+            desktop.BackgroundUnavailable, match="^BACKGROUND_UNAVAILABLE: the menu item refused expand"
         ):
             _ui_act(window, "expand", name="文件(F)", control_type="MenuItem")
         untouched("the refused menu")

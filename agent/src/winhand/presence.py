@@ -47,6 +47,7 @@ WAIT_S = 2.0  # a desktop action waits at most this long for them (an approval m
 IDLE_WAIT_S = 40.0  # wait_idle: the longest one call waits for them to stop
 STOP_S = 60.0  # desktop actions are refused this long after the stop keys
 OURS_MS = 500  # input that arrives this soon after winhand sent some is winhand's own
+OWN_INPUT_MS = 3000  # own_input: the input Windows sends for a menu comes this soon after the step began
 BORDER_LINGER_S = 2.0
 BORDER_PX = 4
 BORDER_RGB = (255, 120, 0)
@@ -129,12 +130,16 @@ def note_sent() -> None:
         _ours = _tick()
 
 
-def _span(opened: int) -> None:
-    """Input from `opened` until now was not the person using the machine. Spans older than the
-    longest idle time (60 s) can no longer explain the latest input and are dropped."""
+def _span(opened: int, at_most_ms: int | None = None) -> None:
+    """Input from `opened` until now (or for at_most_ms, when that is shorter) was not the person
+    using the machine. Spans older than the longest idle time (60 s) can no longer explain the
+    latest input and are dropped."""
     now = _tick()
+    closed = now
+    if at_most_ms is not None and _diff(now, opened) > at_most_ms:
+        closed = (opened + at_most_ms) & 0xFFFFFFFF
     with _lock:
-        _spans[:] = [s for s in _spans if _diff(now, s[1]) <= 61_000][-63:] + [(opened, now)]
+        _spans[:] = [s for s in _spans if _diff(now, s[1]) <= 61_000][-63:] + [(opened, closed)]
 
 
 @contextlib.contextmanager
@@ -150,20 +155,23 @@ def dialog() -> Iterator[None]:
 
 @contextlib.contextmanager
 def own_input() -> Iterator[None]:
-    """Around the step of a ui action that works the control. For some controls Windows sends real
-    input itself: it opens, closes and picks the items of a classic Win32 menu that way (CI run
+    """Around the step of a ui action that works a menu control. Windows sends real input itself
+    for those: it opens, closes and picks the items of a classic Win32 menu that way (CI run
     48840103109, 2026-12-12: the system's last-input time moved at each of the three, and at no list,
     tree, text box or button action). That input counted as the person's, so the next action waited
     for them: 5 s while the wait was 10 s, owner_active since it is 2 s. Input that arrives during
     the step is winhand's own, as after note_sent, but only inside an action that waited for the
     person first (acting, not background): a background action sends none, and what arrives during
-    one is theirs."""
+    one is theirs. Only for menu controls and for OWN_INPUT_MS from the step's start: around every
+    control action and for as long as it took (a button's handler, 5 s; a slow program, 20 s), a key
+    the person pressed meanwhile was taken for winhand's and the next action went on over them
+    (review of 2026-12-12)."""
     opened = _tick()
     try:
         yield
     finally:
         if getattr(_local, "waited", False):
-            _span(opened)
+            _span(opened, OWN_INPUT_MS)
 
 
 def owner_input_ago(idle_s: float = IDLE_S) -> float | None:
@@ -255,6 +263,13 @@ def before(what: str, wait: bool = True) -> dict:
     return {"waited_for_owner_s": round(waited, 1)} if waited >= POLL_S else {}
 
 
+def again(what: str) -> None:
+    """Inside an action, right before the part that changes something, when finding the control or
+    the person's approval came first: the stop keys once more, and, in an action that waited for the
+    person (acting, not background), that they are still away."""
+    before(what, wait=getattr(_local, "waited", False))
+
+
 def wait_idle(timeout_s: float = IDLE_WAIT_S) -> dict:
     """Wait until the person has left the mouse and keyboard alone for owner_idle_s: what a caller
     does after owner_active when it would rather wait than do something else."""
@@ -262,8 +277,8 @@ def wait_idle(timeout_s: float = IDLE_WAIT_S) -> dict:
     began = time.monotonic()
     deadline = began + max(0.0, min(float(timeout_s), IDLE_WAIT_S))
     ago = owner_input_ago(conf["idle_s"]) if conf["yield"] else None
-    while ago is not None and time.monotonic() < deadline and not stopped_left():
-        time.sleep(POLL_S)
+    while ago is not None and (left := deadline - time.monotonic()) > 0 and not stopped_left():
+        time.sleep(min(POLL_S, left))  # not past the time the caller gave
         ago = owner_input_ago(conf["idle_s"])
     out: dict = {
         "matched": ago is None,
@@ -286,12 +301,14 @@ def wait_idle(timeout_s: float = IDLE_WAIT_S) -> dict:
 @contextlib.contextmanager
 def acting(what: str, background: bool = False) -> Iterator[dict]:
     """Around a desktop action: wait for the owner, show the frame, and take it away a little after
-    the last action. Nested actions wait once, at the outermost one that may wait: a background ui
-    action waits for nobody, a foreground step inside it (its fallback click, keys) does."""
+    the last action. A background ui action waits for nobody; every foreground step does, also inside
+    an action that waited already (ui click: the window to the front, then the click): finding the
+    control or the person's approval in between can take long, and they may have come back or pressed
+    the stop keys meanwhile (until 2026-12-12 a nested step went on unchecked)."""
     global _active, _quiet_since
     depth = getattr(_local, "depth", 0)
     waited = getattr(_local, "waited", False) if depth else False
-    if depth == 0 or not (background or waited):
+    if depth == 0 or not background:
         said = before(what, wait=not background)
     else:
         said = {}

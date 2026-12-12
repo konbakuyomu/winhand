@@ -379,6 +379,8 @@ _VAGUE_TYPES = {"Pane", "Custom", "Window", ""}
 # Automation's SetFocus brought a WinForms window, a Store app and an Electron one to the front
 # every time on 2026-12-12, BackgroundGuard or not): never a background action.
 _FOREGROUND_STEPS = {"click", "keys", "type", "focus"}
+# Controls of a classic menu: Windows opens, closes and picks them with real input of its own.
+_MENU_TYPES = {"MenuItem", "Menu", "MenuBar"}
 _VERB_PATTERNS = {
     "invoke": {"Invoke", "Toggle", "SelectionItem", "ExpandCollapse"},
     "toggle": {"Toggle"},
@@ -787,9 +789,28 @@ def _hidden_chromium(w: dict) -> str | None:
     hwnd = w["hwnd"]
     if desktop.host_kind(w.get("class") or "") != "chromium" or desktop.in_front(hwnd):
         return None
-    return {"minimized": "minimized", "covered": "completely covered by other windows"}.get(
-        desktop.out_of_sight(hwnd) or ""
-    )
+    return {
+        "minimized": "minimized",
+        "covered": "completely covered by other windows",
+        # not told apart from "in sight" until 2026-12-12: a window nobody can vouch for went on
+        "unknown": "not found among the windows on the screen (closed?), so nobody can say that any of it shows",
+    }.get(desktop.out_of_sight(hwnd) or "")
+
+
+def _refuse_hidden(w: dict, action: str) -> None:
+    """BACKGROUND_UNAVAILABLE for a control action in place on a Chromium window nobody can see.
+    Without the control: this is said before the window's controls are read and before the person
+    is asked to approve something that will not be done, and again right before the control is
+    worked, because the window may have been covered or minimized while they answered."""
+    hidden = _hidden_chromium(w) if action not in _FOREGROUND_STEPS else None
+    if hidden:
+        raise desktop.BackgroundUnavailable(
+            f"BACKGROUND_UNAVAILABLE: this window is {hidden}, and a Chromium or Electron window that "
+            "is minimized or completely covered comes to the front by itself as soon as one of its "
+            "controls is worked; nothing was done. window(action='focus') on it first (that waits for "
+            "the person to be idle), then this again; or use the program's own command line where it "
+            "has one"
+        )
 
 
 def _ui_act(
@@ -808,6 +829,10 @@ def _ui_act(
     read back, and any window that opened because of it."""
     hwnd = w["hwnd"]
     desktop.refuse_own(hwnd)  # WinHand's own dialogs: no need to look for the control first
+    _refuse_hidden(w, action)
+    # a password manager's control text is as private as its picture: what follows answers with it
+    # (the matches, a disabled control, the control read back), so the person is asked before
+    desktop.require_capture(w)
     if ref is not None:
         found = [_by_ref(hwnd, ref)]
         snapshot = {"backend": "native" if found[0].get("_element") is not None else "powershell"}
@@ -834,39 +859,60 @@ def _ui_act(
     target = found[chosen]
     if target.get("enabled") is False:
         raise desktop.DesktopError(f"the control is disabled right now: {_public(target)}")
+    if action == "focus" and target.get("_element") is None and target.get("uia_index") is None:
+        # known before the window is brought forward for nothing: a control found only as a classic
+        # window has no way to take the focus here
+        raise desktop.DesktopError(f"the control does not support focus: {_public(target)}")
     # operating the program: the person's approval first (approvals.py), once the control is known
-    hidden = _hidden_chromium(w) if action not in _FOREGROUND_STEPS else None
-    if hidden:  # before the person is asked to approve something that will not be done
-        raise desktop.BackgroundUnavailable(
-            f"BACKGROUND_UNAVAILABLE: this window is {hidden}, and a Chromium or Electron window in "
-            "that state comes to the front by itself as soon as one of its controls is worked; nothing "
-            f"was done: {_public(target)}. window(action='focus') on it first (that waits for the person "
-            "to be idle), then this again; or use the program's own command line where it has one"
-        )
     which = target.get("name") or name or automation_id or control_type or ""
     desktop.require_operable(hwnd, f"控件操作：{action}「{which}」" if which else f"控件操作：{action}")
+    # finding the control and the approval can each take long: the stop keys, the person (in an
+    # action that waited for them) and what shows of the window are looked at again
+    presence.again(f"ui {action}")
+    _refuse_hidden(w, action)
     before = _window_handles()
     done = None
     if action == "focus":
         # the keyboard focus is the front window's: bringing it forward is part of the action, and said
         behind = not desktop.in_front(hwnd)
         desktop.window_action(hwnd, "focus")
-        done = _act_in_place(hwnd, target, action, value, guarded=False)
-        if done and behind:
-            done += "; the window was brought to the front for it"
-    elif action != "click":
+        brought = "; the window was brought to the front for it" if behind else ""
+        if not desktop.in_front(hwnd):  # SetFocus would pull it forward again, over the one they chose
+            raise desktop.OwnerBusy(
+                "owner_active: another window came to the front right after this one was brought "
+                "forward (the person switched to it?); it was left in front and the control was not "
+                "focused"
+            )
         try:
-            with presence.own_input():  # Windows works some controls with real input: winhand's own then
+            done = _act_in_place(hwnd, target, action, value, guarded=False)
+        except desktop.DesktopError as exc:
+            if not brought:
+                raise
+            raise desktop.DesktopError(f"{exc}{brought}, and stays there") from exc
+        if done:
+            done += brought
+        elif brought:
+            raise desktop.DesktopError(
+                f"the control does not support focus: {_public(target)}{brought}, and stays there"
+            )
+    elif action != "click":
+        # Windows works a classic menu with real input of its own: winhand's then, not the person's
+        own = presence.own_input() if target.get("type") in _MENU_TYPES else contextlib.nullcontext()
+        try:
+            with own:
                 done = _act_in_place(hwnd, target, action, value)
         except uia.Refused as exc:
             if target.get("type") == "MenuItem" and not desktop.in_front(hwnd):
                 # CI run 48840103109: a classic menu of a window behind another is refused like this,
-                # and nothing is sent; in front, Windows opens and picks it with real input
+                # and nothing is sent; in front, Windows opens and picks it with real input. The code
+                # (UIA_E_INVALIDOPERATION) says no more than "not in this state": a likely reason, no
+                # certain one
                 raise desktop.BackgroundUnavailable(
-                    "BACKGROUND_UNAVAILABLE: Windows works a menu like this one with real input, which goes "
-                    f"to the window in front, and this window is not in front ({exc}); nothing was done: "
-                    f"{_public(target)}. window(action='focus') on it first (that waits for the person to be "
-                    "idle), then this again"
+                    f"BACKGROUND_UNAVAILABLE: the menu item refused {action} ({exc}) and its window is not "
+                    "in front. Windows works a classic menu with real input, which goes to the window in "
+                    f"front: the likely reason. Nothing was done: {_public(target)}. window(action='focus') "
+                    "on it first (that waits for the person to be idle), then this again; refused in front "
+                    f"too, the item does not offer {action} in the state it is in"
                 ) from exc
             raise
     if not done and action in ("invoke", "toggle", "select"):
@@ -903,9 +949,9 @@ def _ui_act(
             raise  # the person is using the machine, stopped the AI or refused: no click either
         except desktop.DesktopError:
             pass  # the control may be visible anyway (topmost, or already in front)
-        if w.get("pid") and desktop.pid_at(cx, cy) != w["pid"]:
-            # a real click lands on whatever is there: another program, or what the
-            # control scrolled away from
+        if not desktop.belongs_at(cx, cy, hwnd):
+            # a real click lands on whatever is there: another program, another window of this
+            # one, or what the control scrolled away from
             hidden = " (UI Automation reports it out of sight)" if target.get("offscreen") else ""
             raise desktop.DesktopError(
                 f"another window is at ({cx}, {cy}), where the control is{hidden}; nothing was "
@@ -1006,6 +1052,13 @@ def _ui_act(
     return out
 
 
+def _minimized(hwnd: int) -> bool:
+    try:
+        return bool(desktop.find_window(hwnd).get("minimized"))
+    except desktop.DesktopError:  # gone
+        return False
+
+
 def _ui_steps(w: dict, steps: list[dict], verify_wait_s: float) -> dict:
     """Several actions on one window in order, stopping at the first that fails or does not take;
     then a picture of where it ended (FlaUI-MCP's windows_batch, computer use's action lists)."""
@@ -1017,14 +1070,15 @@ def _ui_steps(w: dict, steps: list[dict], verify_wait_s: float) -> dict:
     results: list[dict] = []
     stopped = None
     shot_of = hwnd
-    background = desktop.background_ok(w)
     for n, step in enumerate(steps, 1):
         action = (step.get("action") or "").strip()
+        # By what is in front now, not when the steps began (until 2026-12-12): after a focus, keys or
+        # click step the window is the one in front, and a control worked in it lands in what the
+        # person does there, so it waits for them like real input. wait only reads.
+        background = action == "wait" or (action not in _FOREGROUND_STEPS and desktop.background_ok(w))
         try:
             # the stop keys end the steps here; a real click, keys and text wait for the person
-            with presence.acting(
-                f"ui step {n} {action}", background=background and action not in _FOREGROUND_STEPS
-            ):
+            with presence.acting(f"ui step {n} {action}", background=background):
                 if action in ("keys", "type"):
                     text = step.get("value") or ""
                     desktop.require_operable(hwnd, f"按键：{text[:40]}" if action == "keys" else "输入文字")
@@ -1339,8 +1393,9 @@ def register(mcp: FastMCP) -> None:
     ) -> dict:
         """List the visible windows and monitors, act on one window, or wait (up to 40 s) for a
         window to appear or go away (an installer step, a dialog, a program starting). move and
-        minimize on a window behind the person's do not wait for them; focus, restore, maximize and
-        close do."""
+        minimize on a window behind the person's do not wait for them (a topmost window does, and
+        a move of a minimized or maximized window or of one lying above theirs); focus, restore,
+        maximize and close do."""
 
         if action == "read":
             action = "list"
@@ -1491,10 +1546,11 @@ def register(mcp: FastMCP) -> None:
         and installers. A program that draws its own interface (no controls): use ocr.
         inspect lists them, each with a ref; invoke/toggle/select/set_value/... find one by ref or
         name/automation_id/type and use it without moving the mouse or taking the foreground; a control
-        they cannot reach that way answers BACKGROUND_UNAVAILABLE and nothing is done (so does a
-        minimized or completely covered Chromium/Electron window: it would come to the front by itself).
-        click is a real mouse click on it, focus gives it the keyboard focus: for both the window comes
-        to the front, and they wait for the person to be idle.
+        invoke/toggle/select cannot work that way answers BACKGROUND_UNAVAILABLE and nothing is done
+        (so does a minimized or completely covered Chromium/Electron window: it would come to the
+        front by itself). In the window the person is in (or a dialog of it) and in WPF windows these
+        wait for the person to be idle, as do click, a real mouse click on the control, and focus,
+        which gives it the keyboard focus: for those two the window comes to the front.
         Actions run once, then read back the control. verified=true means its observable state
         matches; false means a mismatch; null means the outcome cannot be confirmed. A dialog or popup
         of the window that the action opened is listed in new_windows; other new windows are only
@@ -1516,6 +1572,14 @@ def register(mcp: FastMCP) -> None:
             if steps:
                 done = _ui_steps(w, [step.model_dump() for step in steps], verify_wait_s)
                 out = done["out"]
+                if out["steps"][-1].get("error") and _minimized(done["shot_of"]):
+                    # a picture of a minimized window shows it for a moment (desktop.peek): not after
+                    # a step that was refused or failed and says nothing was done
+                    out["screenshot"] = (
+                        "no picture: the window is minimized and the steps ended in an error; it was "
+                        "not shown for one. screenshot(window=...) takes it when you want it"
+                    )
+                    return out
                 try:
                     data, fmt, facts = desktop.screenshot(done["shot_of"])
                 except desktop.DesktopError as exc:

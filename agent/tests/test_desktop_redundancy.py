@@ -91,7 +91,7 @@ def _fake_window(monkeypatch, **extra):
     # not WinHand's own window, and allowed (approvals are tested in test_approvals.py)
     monkeypatch.setattr(td.desktop, "refuse_own", lambda hwnd: {})
     monkeypatch.setattr(td.desktop, "require_operable", lambda hwnd, what: None)
-    monkeypatch.setattr(td.desktop, "pid_at", lambda x, y: window["pid"])  # nothing covers it
+    monkeypatch.setattr(td.desktop, "belongs_at", lambda x, y, top: True)  # nothing covers it
     return window
 
 
@@ -304,7 +304,7 @@ async def test_scrolls_a_row_into_view_before_clicking_it(monkeypatch):
 
 async def test_a_mouse_click_on_a_control_needs_the_control_on_screen(monkeypatch):
     _fake_window(monkeypatch)
-    monkeypatch.setattr(td.desktop, "pid_at", lambda x, y: 4321)  # another program's window is there
+    monkeypatch.setattr(td.desktop, "belongs_at", lambda x, y, top: False)  # another window is there
     monkeypatch.setattr(uia, "snapshot", lambda hwnd, timeout=0: {"window": "app", "count": 1, "elements": [
         {"index": 0, "type": "ListItem", "name": "row 90", "automation_id": "", "hwnd": 0, "enabled": True,
          "rect": [100, 2000, 50, 20], "offscreen": True, "patterns": [], "_runtime_id": [5], "_element": object()},

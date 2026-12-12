@@ -216,10 +216,10 @@ async def test_a_classic_menu_of_a_window_behind_says_why_it_was_refused(monkeyp
     if in_front:
         assert on_menu == plain
     else:
-        assert on_menu.startswith(
-            "BACKGROUND_UNAVAILABLE: Windows works a menu like this one with real input"
-        )
-        assert "nothing was done" in on_menu and "window(action='focus')" in on_menu and plain in on_menu
+        assert on_menu.startswith("BACKGROUND_UNAVAILABLE: the menu item refused expand")
+        assert "its window is not in front" in on_menu and "the likely reason" in on_menu
+        assert "Nothing was done" in on_menu and "window(action='focus')" in on_menu and plain in on_menu
+        assert "does not offer expand" in on_menu  # the code only says "not in this state"
 
 
 async def test_click_is_still_the_real_mouse(monkeypatch):
@@ -312,13 +312,18 @@ class _Desk:
 
     owners = {7: 6}
 
-    def __init__(self, front=5, after=6, switched=6, iconic=False):
+    def __init__(self, front=5, after=6, switched=6, iconic=False, between=0):
         self.front, self.after, self.switched, self.iconic = front, after, switched, iconic
+        self.between = between  # how often Windows reports no window in front after SetForegroundWindow
         self.calls: list[str] = []
+        self.slept: list[float] = []
         self.AttachThreadInput = Mock()
         self.BringWindowToTop = Mock()
 
     def GetForegroundWindow(self):
+        if self.between and self.calls and self.calls[-1] == "set":
+            self.between -= 1
+            return None  # one window is handing over to another
         return self.front
 
     def IsIconic(self, hwnd):
@@ -349,7 +354,11 @@ def desk(monkeypatch):
         monkeypatch.setattr(desktop, "IS_WINDOWS", True)
         monkeypatch.setattr(desktop, "user32", fake, raising=False)
         monkeypatch.setattr(desktop, "kernel32", Mock(GetCurrentThreadId=Mock(return_value=1)), raising=False)
-        monkeypatch.setattr(desktop, "time", types.SimpleNamespace(sleep=lambda s: None))
+        now = [0.0]
+        clock = types.SimpleNamespace(
+            sleep=lambda s: now.__setitem__(0, now[0] + s) or fake.slept.append(s), monotonic=lambda: now[0]
+        )
+        monkeypatch.setattr(desktop, "time", clock)
         monkeypatch.setattr(desktop, "_unlock_foreground", lambda: fake.calls.append("key"))
         return fake
 
@@ -385,6 +394,21 @@ def test_a_window_the_person_switched_to_meanwhile_stays_in_front(desk):
     assert fake.calls == ["key", "set"] and fake.front == 8  # not forced a second time
 
 
+def test_the_moment_between_two_windows_is_waited_out(desk):
+    """While one window hands over to another Windows reports none in front. Taken for "nobody in
+    front" (until 2026-12-12) the target was forced forward over the window the person was
+    switching to."""
+    fake = desk(after=8, between=3)
+    with pytest.raises(desktop.OwnerBusy, match="^owner_active: another window came to the front"):
+        desktop._force_foreground(6)
+    assert fake.calls == ["key", "set"] and fake.front == 8  # not forced a second time
+    fake = desk(after=6, between=2)  # the target itself, a moment later
+    assert desktop._force_foreground(6) is True and fake.calls == ["key", "set"]
+    fake = desk(after=None)  # still none after the wait: nobody holds the foreground
+    assert desktop._force_foreground(6) is True and fake.calls == ["key", "set", "switch"]
+    assert 0.25 <= sum(fake.slept) - 0.15 - 0.2 <= 0.35  # waited about 0.3 s for a window to show
+
+
 def test_the_targets_own_dialog_coming_forward_is_not_the_person(desk):
     fake = desk(after=7, switched=7)  # the target is disabled behind its modal dialog
     assert desktop._force_foreground(6) is False and fake.calls == ["key", "set", "switch"]
@@ -407,8 +431,15 @@ class _Shell:
 
     owners = {7: 6}
 
-    def __init__(self, front=5, minimized=(), maximized=()):
+    def __init__(self, front=5, minimized=(), maximized=(), order=(5, 6, 7, 9)):
         self.front, self.minimized, self.maximized = front, set(minimized), set(maximized)
+        self.order = order  # front to back
+
+    def EnumWindows(self, each, _):
+        for hwnd in self.order:
+            if not each(hwnd, 0):
+                return False
+        return True
 
     def GetForegroundWindow(self):
         return self.front
@@ -434,6 +465,9 @@ class _Shell:
         (6, "minimize", {}, True),
         (6, "minimize", {"maximized": [6]}, True),
         (6, "move", {"front": None}, True),  # nothing in front
+        (6, "move", {"order": (6, 5)}, False),  # not topmost, yet above theirs: moved, it would cover it
+        (6, "minimize", {"order": (6, 5)}, True),  # taking it away covers nothing
+        (6, "move", {"order": (8, 9)}, False),  # neither is among the windows: unknown is not below
         (5, "move", {}, False),  # the window the person is in
         (5, "minimize", {}, False),
         (6, "move", {"front": 7}, False),  # the person is in its dialog
@@ -452,6 +486,7 @@ def test_only_moving_or_minimizing_an_ordinary_window_behind_is_quiet(
     monkeypatch, hwnd, action, shell, expected
 ):
     monkeypatch.setattr(desktop, "IS_WINDOWS", True)
+    monkeypatch.setattr(desktop, "WNDENUMPROC", lambda fn: fn, raising=False)  # defined on Windows only
     monkeypatch.setattr(desktop, "user32", _Shell(**shell), raising=False)
     assert desktop.quiet_window_action({"hwnd": hwnd}, action) is expected
 
