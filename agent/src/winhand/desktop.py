@@ -527,9 +527,23 @@ def require_operable(hwnd, what: str) -> None:
                 f"Cannot tell which program owns the window {facts['title'][:80]!r} (it may be closing). "
                 "Nothing was sent; take a new screenshot and try again."
             )
-        if approvals.status(app.exe, app.console) == "ask":
-            require_desktop()  # locked: nobody could see or answer the dialog; say so at once
+        _before_asking(app, what)
         approvals.check(app, what)
+
+
+def _before_asking(app, what: str) -> None:
+    """Before the person is asked to allow a program. The dialog stays on top of their windows and
+    takes the keyboard: not while the screen is locked (nobody could see or answer it; said at
+    once), not after the stop keys, and not under their hands while they use the mouse or keyboard
+    (presence.asking). Only when a new dialog would open: one that is open already is theirs to
+    answer, and their way to it is no reason to refuse the call that waits for it."""
+    from . import approvals, presence
+
+    if approvals.status(app.exe, app.console) != "ask":
+        return
+    require_desktop()
+    if approvals.will_ask(app.exe, app.console):
+        presence.asking(what, so_far=f"they were not asked to allow {app.exe}, nothing was done")
 
 
 def _on_screen(x: int, y: int) -> bool:
@@ -1623,8 +1637,7 @@ def require_capture(w: dict, what: str = "截图") -> None:
     if (w.get("process") or "").lower() not in approvals.PROTECTED_EXES:
         return
     app = app_of(w["hwnd"])
-    if approvals.status(app.exe, app.console) == "ask":
-        require_desktop()
+    _before_asking(app, what)
     try:
         approvals.check(app, what)
     except approvals.NotOperable as exc:
@@ -2252,6 +2265,10 @@ HOLD_MAX_S = 10.0
 REPEAT_MAX = 50
 
 
+def _modifier_names(held) -> str:
+    return "+".join(k for k, v in _MODIFIERS.items() if v in held and k not in ("control", "cmd"))
+
+
 def modifier_codes(modifiers) -> list[int]:
     """'ctrl+shift' or ['ctrl', 'shift'] as virtual-key codes, each once."""
     if not modifiers:
@@ -2300,10 +2317,12 @@ def _aims(
     end: tuple[int, int] | None,
     keys: str | None = None,
     text: str | None = None,
+    held=(),
 ) -> list[tuple]:
     """Where an input action goes, each with the words that name it to the person: ("at", x, y,
     words) the window under that point for mouse buttons and wheels, ("foreground", words) the one
-    in front for keys, ("shell", words) the shell for Windows-key combinations."""
+    in front for keys, ("shell", words) the shell for Windows-key combinations. held: the
+    modifiers held during a mouse action (virtual-key codes)."""
     typed = f"输入文字（{len(text or '')} 个字）"
     if action == "type" and point is not None:  # type clicks there first: the text goes to that window
         return [("at", *point, f"点击 {point} 后{typed}")]
@@ -2326,6 +2345,15 @@ def _aims(
     aims.append(("at", *point, f"{word} {point}"))
     if end is not None:
         aims.append(("at", *end, f"{word}到 {end}"))
+    if held:
+        # Modifiers held for a click are keys: they go to the window in front, the Windows key to
+        # the shell as well, and that need not be the window under the point. After the points: the
+        # first aim stays the window the mouse goes to. (They were sent with only the window at the
+        # point looked at, until the fifth review of 2026-12-12.)
+        with_keys = f"{word}时按住 {_modifier_names(held)}"
+        if 0x5B in held:
+            aims.append(("shell", with_keys))
+        aims.append(("foreground", with_keys))
     return aims
 
 
@@ -2335,6 +2363,7 @@ def _check_target(
     end: tuple[int, int] | None,
     keys: str | None = None,
     text: str | None = None,
+    held=(),
 ) -> list[int]:
     """Refuse input to a window that may not be operated (require_operable), asking the person
     where they have not allowed its program yet: the one under the pointer for mouse buttons and
@@ -2342,7 +2371,7 @@ def _check_target(
     it looked at: the caller compares them with the ones the input would go to when it is sent
     (_receivers)."""
     checked = []
-    for kind, *where, what in _aims(action, point, end, keys, text):
+    for kind, *where, what in _aims(action, point, end, keys, text, held):
         if kind == "at":
             checked.append(check_window_at(*where, what))
         elif kind == "shell":
@@ -2352,10 +2381,10 @@ def _check_target(
     return checked
 
 
-def _receivers(action, point, end, keys=None, text=None) -> list[int]:
+def _receivers(action, point, end, keys=None, text=None, held=()) -> list[int]:
     """The windows the input would go to right now, in the order of _check_target, nobody asked."""
     found = []
-    for kind, *where, _ in _aims(action, point, end, keys, text):
+    for kind, *where, _ in _aims(action, point, end, keys, text, held):
         if kind == "at":
             found.append(window_at(*where))
         elif kind == "shell":
@@ -2374,7 +2403,7 @@ def _of_window(hwnd: int, top: int) -> bool:
 LAST_LOOKS = 3  # times an input action looks at where it goes before it gives up
 
 
-def _last_looks(action, point, end, keys, text, so_far: str) -> list[int]:
+def _last_looks(action, point, end, keys, text, so_far: str, held=()) -> list[int]:
     """The windows the input goes to, each one allowed (_check_target asks the person where it is
     not yet), and still the ones it goes to once the stop keys and the person were looked at again.
     Asking them can take as long as they take to answer (40 s), waiting for them to leave the
@@ -2387,9 +2416,9 @@ def _last_looks(action, point, end, keys, text, so_far: str) -> list[int]:
     from . import presence
 
     for _ in range(LAST_LOOKS):
-        checked = _check_target(action, point, end, keys, text)
+        checked = _check_target(action, point, end, keys, text, held)
         presence.again(f"input {action}", so_far=so_far)
-        if _receivers(action, point, end, keys, text) == checked:
+        if _receivers(action, point, end, keys, text, held) == checked:
             return checked
     raise DesktopError(
         f"the window the input would go to changed {LAST_LOOKS} times while it was checked; "
@@ -2540,14 +2569,12 @@ def input_action(
                 shows = point is not None and root_window_at(*point) == target["hwnd"]
                 if not focused and (_to_the_front_window(action, point) or not shows):
                     raise DesktopError("Windows refused to bring the window forward; nothing was sent")
-        checked = _last_looks(action, point, drag_end, keys, text, so_far)
+        checked = _last_looks(action, point, drag_end, keys, text, so_far, held)
         _refuse_elsewhere(action, point, checked, target, expect, so_far)
         done.update(said)
         if held:
             _send(*[_key(c) for c in held])
-            done["modifiers"] = "+".join(
-                k for k, v in _MODIFIERS.items() if v in held and k not in ("control", "cmd")
-            )
+            done["modifiers"] = _modifier_names(held)
         try:
             if action == "type" and point is not None:
                 # The click can bring another window to the front (a link, a launcher, a dialog of
@@ -2567,8 +2594,21 @@ def input_action(
                         f"no window is in front after the click; {so_far}. Take a new look "
                         "(screenshot, window list), then type without x and y"
                     )
-                checked = _last_looks("type", None, None, None, text, so_far)
-                _refuse_elsewhere("type", None, checked, target, None, so_far)
+                try:
+                    # the stop keys and the person first: the look at the window in front can
+                    # open the dialog that asks them about a program the click brought forward
+                    presence.again("input type", so_far=so_far)
+                    checked = _last_looks("type", None, None, None, text, so_far)
+                    _refuse_elsewhere("type", None, checked, target, None, so_far)
+                except DesktopError as exc:
+                    if so_far not in str(exc):
+                        # said by whoever refused, who knows nothing of the click ("Nothing was
+                        # sent"): the caller would click again to type
+                        exc.args = (
+                            f"{exc} [Before this, the click at ({point[0]}, {point[1]}) went out; "
+                            "no text was typed. Look before clicking there again.]",
+                        )
+                    raise
                 done.update(said)
                 _act("type", None, None, button, text, None, amount, duration_s, repeat, done)
             else:

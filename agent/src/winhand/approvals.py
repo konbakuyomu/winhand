@@ -375,6 +375,14 @@ def status(exe: str, console: bool = False) -> str:
         return _status(key, console)
 
 
+def will_ask(exe: str, console: bool = False) -> bool:
+    """Whether check() would open a new dialog now: the person has not decided about the program,
+    and no dialog about it is open (one that is open is theirs to answer; the call waits for it)."""
+    key = normalize(exe)
+    with _lock:
+        return _status(key, console) == "ask" and key not in _pending
+
+
 _call = threading.local()
 
 

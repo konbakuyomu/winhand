@@ -466,19 +466,19 @@ class _Step:
 
 def _guarded(hwnd, fn, *args, timeout, check=None):
     """fn(*args, before) on the UI Automation thread, under the guard on hwnd's window. fn calls
-    `before` right before the method that changes something (_act). There, in this order: the guard
-    still holds (desktop.BackgroundGuard.holds); the caller's last look (check), whose refusal is
-    the answer; and nobody gave up on the call meanwhile. A call that timed out before it got there
+    `before` right before the method that changes something (_act). There, in this order: the
+    caller's last look (check), whose refusal is the answer; the guard still holds
+    (desktop.BackgroundGuard.holds); and nobody gave up on the call meanwhile. A call that timed out before it got there
     is called off and says nothing was done: until the fourth review of 2026-12-12 it went on once
     the program answered, after the caller had been told and whatever the person had done since."""
     g = desktop.BackgroundGuard(hwnd) if hwnd is not None else None
     step = _Step()
 
     def before() -> None:
-        if g is not None and not g.holds():
-            raise desktop.BackgroundUnavailable(desktop.NO_GUARD)
         if check is not None:
             check()  # raises: nothing was done
+        if g is not None and not g.holds():  # after the look, which reads settings and windows
+            raise desktop.BackgroundUnavailable(desktop.NO_GUARD)
         if not step.reach():
             raise NoAnswer(CALLED_OFF)  # nobody waits for this call any more
 
@@ -489,16 +489,19 @@ def _guarded(hwnd, fn, *args, timeout, check=None):
         return call(fn, *args, before, timeout=timeout)
     except NoAnswer as exc:
         started = getattr(exc, "started", True)
+        called_off = started and step.give_up()  # settled first: the control is not worked from here on
         if g is not None and started:  # one that never started holds nothing
+            # Also for a call that was called off: its thread is still inside the program, and
+            # taking the changes off sends to that window, which would hold this caller as well.
             deferred = True
             exc.future.add_done_callback(lambda _f: g.release())
             timer = threading.Timer(GUARD_CAP_S, g.release)
             timer.daemon = True
             timer.start()
-        if started and step.give_up():
-            called_off = NoAnswer(CALLED_OFF)
-            called_off.future, called_off.started = getattr(exc, "future", None), False
-            raise called_off from None
+        if called_off:
+            late = NoAnswer(CALLED_OFF)
+            late.future, late.started = getattr(exc, "future", None), False
+            raise late from None
         raise
     finally:
         if g is not None and not deferred:

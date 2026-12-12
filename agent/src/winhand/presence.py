@@ -328,6 +328,18 @@ def again(what: str, background: bool | None = None, so_far: str = "nothing was 
     _give_way(what, waited, so_far, shared=inside or getattr(_local, "call", False))
 
 
+def asking(what: str, so_far: str = "nothing was done") -> None:
+    """Right before the person is asked to allow a program (approvals.py: a dialog that stays on
+    top of their windows and takes the keyboard): the stop keys, and that they are away from the
+    mouse and keyboard, whatever kind of action asks. One in the background goes on while they
+    work, and its dialog opened under their hands; so did the one for a program that a click had
+    just brought forward, after the stop keys too (until the fifth review of 2026-12-12). Out of
+    the action's one share of waiting. The action stays what it is: one in the background does not
+    wait for them from here on, as it does after again(background=False)."""
+    inside = bool(getattr(_local, "depth", 0))
+    _give_way(what, True, so_far, shared=inside or getattr(_local, "call", False))
+
+
 def waits() -> bool:
     """Whether the action this thread is in waits for the person (acting without background, or
     made to by again): what a last look on another thread has to know."""

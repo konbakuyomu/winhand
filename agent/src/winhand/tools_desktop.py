@@ -744,7 +744,15 @@ def _act_in_place(
     before each way works the control; what it raises is the answer and nothing was done."""
     done = None
     guard = desktop.background if guarded else (lambda _hwnd: contextlib.nullcontext())
-    look = check or (lambda: None)
+
+    def look(held=None) -> None:
+        """The caller's last look, then that the guard still holds (uia.act does both itself): one
+        Windows did not take lets the action through only while its window is in front."""
+        if check is not None:
+            check()
+        if held is not None and not held.holds():
+            raise desktop.BackgroundUnavailable(desktop.NO_GUARD)
+
     patterns = set(target.get("patterns") or ())
     can = action == "focus" or patterns & _VERB_PATTERNS.get(action, set())
     if (
@@ -754,8 +762,8 @@ def _act_in_place(
     ):
         # a posted click: UI Automation's Invoke waits while the button's handler runs,
         # all the time a modal dialog it opens stays open
-        with desktop.background(hwnd):
-            look()
+        with desktop.background(hwnd) as held:
+            look(held)
             done = desktop.native_act(target, action, value)
     if not done and target.get("_element") is not None and can:
         handler = action in ("invoke", "toggle", "select", "expand")
@@ -777,16 +785,16 @@ def _act_in_place(
             # the program is still in the control's handler, typically a dialog it opened
             done = "sent; the program has not finished handling it (a dialog it opened may be waiting)"
     elif not done and target.get("uia_index") is not None and can:
-        with guard(hwnd):
-            look()
+        with guard(hwnd) as held:
+            look(held)
             done = _run_uia(
                 hwnd, Mode="act", Index=target["uia_index"], ExpectName=target["_expect"],
                 ExpectId=",".join(map(str, target.get("_runtime_id", []))),
                 Do=action, Value=value,
             )["done"]  # fmt: skip
     if not done and target.get("native"):
-        with desktop.background(hwnd):
-            look()
+        with desktop.background(hwnd) as held:
+            look(held)
             done = desktop.native_act(target, action, value)
     return done
 

@@ -203,9 +203,13 @@ Quick rules
   take 40 s). Input goes only to a window that was checked: when another one is in front or at the
   point by then, that one is checked first, and input for a named window (window=, a control's
   click) is not sent to any other: keys and text go by the window in front, the mouse by the one
-  at the point, or under the pointer without x and y. input type with x and y clicks, then checks
-  the window in front again before the text ("the click went out, no text was typed" when the
-  click brought another one forward that may not have it). A background action is judged again
+  at the point, or under the pointer without x and y (a drag: where it starts). Modifiers held
+  for a mouse action are keys: the window in front is checked for them too. The dialog that asks
+  the person about a program does not open while they use the mouse or keyboard or after the stop
+  keys, for a background action either: owner_active, nobody was asked. input type with x and y
+  clicks, then checks the window in front again before the text ("the click went out, no text was
+  typed" when the click brought another one forward that may not have it). A background action is
+  judged again
   then too, and once more right before the control is worked: it gives way when its window has
   become the one they work in meanwhile. When the program does not answer in time before its
   control was worked, the action is called off and nothing was done; it is not done later. Then do

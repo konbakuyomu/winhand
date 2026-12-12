@@ -292,9 +292,14 @@ async def test_scrolls_a_row_into_view_before_clicking_it(monkeypatch):
         {"index": 0, "type": "ListItem", "name": "row 90", "automation_id": "", "hwnd": 0, "enabled": True,
          "rect": None, "offscreen": True, "patterns": ["ScrollItem"], "_runtime_id": [5], "_element": element},
     ]})  # fmt: skip
-    monkeypatch.setattr(
-        uia, "scroll_into_view", lambda e, hwnd=None, check=None: [100, 200, 50, 20] if e is element else None
-    )
+    looked = []
+
+    def scroll(e, hwnd=None, check=None):
+        check()  # the last look ui click hands over (none until the fourth review of 2026-12-12)
+        looked.append(check.__name__)
+        return [100, 200, 50, 20] if e is element else None
+
+    monkeypatch.setattr(uia, "scroll_into_view", scroll)
     monkeypatch.setattr(td.desktop, "window_action", lambda *a, **k: {})
     monkeypatch.setattr(td.desktop, "input_action", lambda *a, **k: clicks.append(a) or {})
     async with Client(build_server(Config())) as client:
@@ -304,6 +309,7 @@ async def test_scrolls_a_row_into_view_before_clicking_it(monkeypatch):
             )
         ).structured_content
     assert clicks == [("click", 125, 210)] and done["done"] == "clicked at (125, 210)"
+    assert looked == ["look"]
 
 
 async def test_a_mouse_click_on_a_control_needs_the_control_on_screen(monkeypatch):

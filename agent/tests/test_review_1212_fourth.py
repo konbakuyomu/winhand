@@ -232,8 +232,17 @@ def test_the_last_look_comes_after_the_program_said_what_the_control_offers(monk
     came before it: the stop keys pressed while the program was busy did not hold the control back."""
     _uia_thread(monkeypatch)
     order = []
-    assert uia.act(_Element(order), verb, "x", check=lambda: order.append("look"))
+    worked = _Element(order)
+    assert uia.act(worked, verb, "x", check=lambda: order.append("look"))
     assert order == (["asked"] if verb != "focus" else []) + ["look", method]
+    # the pattern that has the method, and its own interface: the control here offers any
+    offers = {
+        "Select": "SelectionItem",
+        "Expand": "ExpandCollapse",
+        "Collapse": "ExpandCollapse",
+        "SetValue": "Value",
+    }
+    assert worked.patterns == ([(offers.get(method, method),) * 2] if verb != "focus" else [])
     order.clear()
     pressed = []
 
@@ -269,13 +278,14 @@ def test_a_call_that_timed_out_before_the_control_was_reached_is_called_off(monk
     time was up, and when the program answered at last the control was worked all the same: after
     whatever the person had done since, the stop keys included."""
     _uia_thread(monkeypatch)
+    assert uia.call(lambda: "up", timeout=5) == "up"  # the thread is there before the time runs
     order = []
     asked, answer = threading.Event(), threading.Event()
     busy = _Element(order, asking=lambda: (asked.set(), answer.wait(5)))
     with pytest.raises(
         uia.NoAnswer, match="called off before the control was worked: nothing was done"
     ) as late:
-        uia.act(busy, "invoke", timeout=0.3)
+        uia.act(busy, "invoke", timeout=0.5)
     assert asked.is_set() and late.value.started is False
     answer.set()  # the program answers now
     with pytest.raises(uia.NoAnswer):
@@ -287,6 +297,7 @@ def test_a_call_that_reached_the_control_may_have_taken_effect(monkeypatch):
     """The other side of it: the control's own method is what does not come back (a dialog it
     opened). That one is still told as it was."""
     _uia_thread(monkeypatch)
+    assert uia.call(lambda: "up", timeout=5) == "up"  # the thread is there before the time runs
     began, let_go = threading.Event(), threading.Event()
 
     class Modal(_Element):
@@ -295,7 +306,7 @@ def test_a_call_that_reached_the_control_may_have_taken_effect(monkeypatch):
             let_go.wait(5)
 
     with pytest.raises(uia.NoAnswer, match="an action may still have taken effect") as slow:
-        uia.act(Modal([]), "invoke", timeout=0.3)
+        uia.act(Modal([]), "invoke", timeout=0.5)
     assert began.is_set() and getattr(slow.value, "started", True) is True
     let_go.set()
     slow.value.future.result(timeout=5)

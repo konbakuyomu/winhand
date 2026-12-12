@@ -304,13 +304,16 @@ class _Element:
 
     def __init__(self, order, asking=lambda: None):
         self.order, self.asking = order, asking
+        self.patterns: list[tuple] = []  # (pattern asked for, interface taken from it)
 
     def GetCurrentPattern(self, pattern_id):
         self.order.append("asked")
+        self.patterns.append((pattern_id, None))
         self.asking()
         return self
 
     def QueryInterface(self, interface):
+        self.patterns[-1] = (self.patterns[-1][0], interface)
         return self
 
     def GetCurrentPropertyValue(self, property_id):
