@@ -158,10 +158,14 @@ def test_a_dialog_that_is_open_already_is_waited_for(monkeypatch, clock, program
     """They are on their way to the dialog an earlier call opened: their mouse is no reason to
     refuse the call that waits for the same answer."""
     _typing(monkeypatch, clock)
-    assert approvals.will_ask("app.exe")
+    before = desktop._before_asking(App("app.exe", "App", "app", 7), "控件操作：invoke")
+    before(False)  # one is open: no refusal
+    with pytest.raises(desktop.OwnerBusy, match="they were not asked to allow app.exe"):
+        before(True)  # a new one would open under their hands
     monkeypatch.setitem(approvals._pending, "app.exe", Future())
-    assert not approvals.will_ask("app.exe")
-    desktop._before_asking(App("app.exe", "App", "app", 7), "控件操作：invoke")  # no refusal
+    with presence.acting("ui invoke", background=True):
+        with pytest.raises(approvals.NotOperable, match="a dialog is open"):  # waits for it, not for them
+            desktop.require_operable(11, "控件操作：invoke")
 
 
 def test_a_picture_of_a_password_manager_is_not_asked_for_under_their_hands(monkeypatch, clock, program):  # noqa: F811
@@ -278,5 +282,6 @@ def test_a_called_off_call_keeps_its_guard_while_inside_the_program(guarded_wind
     until = time.monotonic() + 5
     while held.count and time.monotonic() < until:
         time.sleep(0.01)
-    assert held.count == 0 and guarded_window.style == 0x100 and not guarded_window.disabled
+    with held.lock:  # the count goes to zero before the window is put back, both under this lock
+        assert held.count == 0 and guarded_window.style == 0x100 and not guarded_window.disabled
     assert busy.order == ["asked"]

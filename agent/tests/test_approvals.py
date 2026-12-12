@@ -309,7 +309,9 @@ def _window(monkeypatch, process: str, pid: int = 77, title: str = "x", admin: b
     monkeypatch.setattr(desktop, "is_elevated", lambda pid: admin)
     monkeypatch.setattr(desktop, "app_of", lambda hwnd: App(process.lower(), title=title, pid=pid))
     checked = []
-    monkeypatch.setattr(approvals, "check", lambda app, what, ask=None: checked.append((app.exe, what)))
+    monkeypatch.setattr(
+        approvals, "check", lambda app, what, ask=None, before=None: checked.append((app.exe, what))
+    )
     return checked
 
 
@@ -339,11 +341,15 @@ def test_other_programs_go_through_approval_unless_it_is_off(monkeypatch):
 
 
 def test_a_locked_screen_is_reported_instead_of_a_dialog_nobody_can_see(monkeypatch):
+    check = approvals.check
     _window(monkeypatch, "notepad.exe")
+    monkeypatch.setattr(approvals, "check", check)  # the real one: it asks before it opens a dialog
     monkeypatch.setattr(desktop, "desktop_state", lambda: "locked")
-    monkeypatch.setattr(approvals, "check", lambda *a, **k: pytest.fail("a dialog was shown"))
+    shown = []
+    monkeypatch.setattr(approvals, "_ask_person", lambda *a: shown.append(a) or "deny")
     with pytest.raises(desktop.DesktopUnavailable):
         desktop.require_operable(5, "点击 (1, 2)")
+    assert shown == [] and not approvals._pending  # no dialog was started
     approvals.allow_always("notepad.exe")
     checked = _window(monkeypatch, "notepad.exe")  # allowed: no dialog needed, the tool says the rest
     desktop.require_operable(5, "点击 (1, 2)")

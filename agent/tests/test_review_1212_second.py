@@ -212,7 +212,7 @@ def test_the_dialog_for_a_password_manager_says_what_it_is_asked_for(monkeypatch
     )
     monkeypatch.setattr(approvals, "status", lambda exe, console=False: "session")
     asked = []
-    monkeypatch.setattr(approvals, "check", lambda app, what: asked.append(what))
+    monkeypatch.setattr(approvals, "check", lambda app, what, before=None: asked.append(what))
     window = {"hwnd": 11, "process": "KeePass.exe"}
     desktop.require_capture(window)
     desktop.require_capture(window, "读取控件（为了 set_value）")

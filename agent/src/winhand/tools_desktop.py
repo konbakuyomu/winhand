@@ -1649,32 +1649,35 @@ def register(mcp: FastMCP) -> None:
             if w.get("admin"):
                 raise desktop.admin_error(w)
             if steps:
-                done = _ui_steps(w, [step.model_dump() for step in steps], verify_wait_s)
-                out = done["out"]
-                if done["refused"]:
-                    # The person is at the machine, pressed the stop keys or did not allow the
-                    # program: nothing more is done for a picture either. Taking one can show a
-                    # minimized window and ask them to allow a password manager's (it did, after
-                    # the stop keys, until the second review of 2026-12-12).
-                    out["screenshot"] = (
-                        "no picture: the steps ended because the person is using the computer, stopped "
-                        "the AI or did not allow the program, and nothing more was done for one"
-                    )
-                    return out
-                if out["steps"][-1].get("error") and _minimized(done["shot_of"]):
-                    # a picture of a minimized window shows it for a moment (desktop.peek): not after
-                    # a step that was refused or failed and says nothing was done
-                    out["screenshot"] = (
-                        "no picture: the window is minimized and the steps ended in an error; it was "
-                        "not shown for one. screenshot(window=...) takes it when you want it"
-                    )
-                    return out
-                try:
-                    data, fmt, facts = desktop.screenshot(done["shot_of"])
-                except desktop.DesktopError as exc:
-                    out["screenshot"] = f"no picture: {exc}"
-                    return out
-                return media_result({**out, "screenshot": facts}, Image(data=data, format=fmt))
+                # the closing picture too: it can ask about a password manager's window, and
+                # waited a 2 s of its own for the person (until the sixth review of 2026-12-12)
+                with presence.one_call():
+                    done = _ui_steps(w, [step.model_dump() for step in steps], verify_wait_s)
+                    out = done["out"]
+                    if done["refused"]:
+                        # The person is at the machine, pressed the stop keys or did not allow the
+                        # program: nothing more is done for a picture either. Taking one can show a
+                        # minimized window and ask them to allow a password manager's (it did, after
+                        # the stop keys, until the second review of 2026-12-12).
+                        out["screenshot"] = (
+                            "no picture: the steps ended because the person is using the computer, stopped "
+                            "the AI or did not allow the program, and nothing more was done for one"
+                        )
+                        return out
+                    if out["steps"][-1].get("error") and _minimized(done["shot_of"]):
+                        # a picture of a minimized window shows it for a moment (desktop.peek): not after
+                        # a step that was refused or failed and says nothing was done
+                        out["screenshot"] = (
+                            "no picture: the window is minimized and the steps ended in an error; it was "
+                            "not shown for one. screenshot(window=...) takes it when you want it"
+                        )
+                        return out
+                    try:
+                        data, fmt, facts = desktop.screenshot(done["shot_of"])
+                    except desktop.DesktopError as exc:
+                        out["screenshot"] = f"no picture: {exc}"
+                        return out
+                    return media_result({**out, "screenshot": facts}, Image(data=data, format=fmt))
             if action == "inspect":
                 # a password manager's control text is as private as its picture
                 desktop.require_capture(w, "读取控件")

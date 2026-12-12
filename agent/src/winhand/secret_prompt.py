@@ -116,11 +116,26 @@ def _approval_dialog(root, request: dict) -> str:
         button.bind("<Return>", lambda event: event.widget.invoke())
     root.bind("<Escape>", lambda _: choose("deny"))
     root.protocol("WM_DELETE_WINDOW", lambda: choose("deny"))
+    if _stop_keys_hold():
+        # pressed while this process was starting (the caller looked before it started it): the
+        # dialog would come up on top of their windows after they told the AI to stop
+        return "stopped"
     root.deiconify()
     root.lift()
     buttons[0].focus_set()
     root.mainloop()
     return answer["value"]
+
+
+def _stop_keys_hold() -> bool:
+    """In the dialog's own process, right before its window is shown: whether the stop keys hold
+    the AI off (presence writes the moment to a file that every winhand process reads)."""
+    try:
+        from . import presence
+
+        return presence.stopped_left() > 0
+    except Exception:  # noqa: BLE001 - a look that fails must not keep the dialog from the person
+        return False
 
 
 def _dialog_command(payload: str) -> list[str]:
@@ -176,7 +191,8 @@ def ask_approval(
         ensure_ascii=False,
     )
     value = _run_dialog(payload, timeout_s, on_shown=on_shown)
-    return value if value in ("deny", "session", "always") else "deny"
+    # "stopped": the stop keys came before the dialog showed itself; nobody was asked, not a refusal
+    return value if value in ("deny", "session", "always", "stopped") else "deny"
 
 
 def _run_dialog(

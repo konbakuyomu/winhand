@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import os
+import re
 import sys
 import threading
 import time
@@ -527,23 +528,25 @@ def require_operable(hwnd, what: str) -> None:
                 f"Cannot tell which program owns the window {facts['title'][:80]!r} (it may be closing). "
                 "Nothing was sent; take a new screenshot and try again."
             )
-        _before_asking(app, what)
-        approvals.check(app, what)
+        approvals.check(app, what, before=_before_asking(app, what))
 
 
-def _before_asking(app, what: str) -> None:
-    """Before the person is asked to allow a program. The dialog stays on top of their windows and
-    takes the keyboard: not while the screen is locked (nobody could see or answer it; said at
-    once), not after the stop keys, and not under their hands while they use the mouse or keyboard
-    (presence.asking). Only when a new dialog would open: one that is open already is theirs to
-    answer, and their way to it is no reason to refuse the call that waits for it."""
-    from . import approvals, presence
+def _before_asking(app, what: str):
+    """What approvals.check calls before the person is asked to allow a program (`new`: a dialog
+    would open now). The dialog stays on top of their windows and takes the keyboard: not while the
+    screen is locked (nobody could see or answer it; said at once), not after the stop keys, and
+    not under their hands while they use the mouse or keyboard (presence.asking). Only when a new
+    dialog would open: one that is open already is theirs to answer, and their way to it is no
+    reason to refuse the call that waits for it. approvals.check asks at the moment it decides, so
+    no dialog opens that this did not see coming."""
+    from . import presence
 
-    if approvals.status(app.exe, app.console) != "ask":
-        return
-    require_desktop()
-    if approvals.will_ask(app.exe, app.console):
-        presence.asking(what, so_far=f"they were not asked to allow {app.exe}, nothing was done")
+    def before(new: bool) -> None:
+        require_desktop()
+        if new:
+            presence.asking(what, so_far=f"they were not asked to allow {app.exe}, nothing was done")
+
+    return before
 
 
 def _on_screen(x: int, y: int) -> bool:
@@ -1637,9 +1640,8 @@ def require_capture(w: dict, what: str = "截图") -> None:
     if (w.get("process") or "").lower() not in approvals.PROTECTED_EXES:
         return
     app = app_of(w["hwnd"])
-    _before_asking(app, what)
     try:
-        approvals.check(app, what)
+        approvals.check(app, what, before=_before_asking(app, what))
     except approvals.NotOperable as exc:
         raise approvals.NotOperable("这是密码管理器，要用请让电脑前的人放开一次。 " + str(exc)) from exc
 
@@ -2604,9 +2606,10 @@ def input_action(
                     if so_far not in str(exc):
                         # said by whoever refused, who knows nothing of the click ("Nothing was
                         # sent"): the caller would click again to type
+                        said_so = re.sub(r"\b([Nn])othing was sent\b", r"\1o text was sent", str(exc))
                         exc.args = (
-                            f"{exc} [Before this, the click at ({point[0]}, {point[1]}) went out; "
-                            "no text was typed. Look before clicking there again.]",
+                            f"{said_so} [Before this, the click at ({point[0]}, {point[1]}) went "
+                            "out; no text was typed. Look before clicking there again.]",
                         )
                     raise
                 done.update(said)

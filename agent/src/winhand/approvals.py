@@ -375,14 +375,6 @@ def status(exe: str, console: bool = False) -> str:
         return _status(key, console)
 
 
-def will_ask(exe: str, console: bool = False) -> bool:
-    """Whether check() would open a new dialog now: the person has not decided about the program,
-    and no dialog about it is open (one that is open is theirs to answer; the call waits for it)."""
-    key = normalize(exe)
-    with _lock:
-        return _status(key, console) == "ask" and key not in _pending
-
-
 _call = threading.local()
 
 
@@ -470,28 +462,52 @@ def _dialog(app: App, action: str, future: Future, ask) -> None:
         future.set_result(answer)
 
 
-def check(app: App, action: str, ask: Callable[[App, str, str | None], str] | None = None) -> None:
+def check(
+    app: App,
+    action: str,
+    ask: Callable[[App, str, str | None], str] | None = None,
+    before: Callable[[bool], None] | None = None,
+) -> None:
     """Return when the AI may operate `app`; raise NotOperable (nothing sent) otherwise. May show
-    the dialog and wait for it up to WAIT_S."""
+    the dialog and wait for it up to WAIT_S.
+
+    `before(new)` is called, outside the lock, when the person has not decided about the program;
+    `new`: a dialog would open now (False: one is open already, the call waits for that one). It
+    refuses by raising. The decision is taken again under the lock once it returns, and a dialog
+    opens only for a call whose `before(True)` has returned. (The caller looked first and called
+    check after, each look under the lock by itself, until the sixth review of 2026-12-12: an
+    allowance that ran out, or a dialog that closed, between the two opened a dialog unasked.)"""
     key = normalize(app.exe)
     app = App(key, app.name, app.title, app.pid, app.console)
-    with _lock:  # deciding and opening the dialog at once: an answer cannot slip in between
-        state = _status(key, app.console)
-        left = _denied_left(key)
-        future = None
-        if state == "ask":
-            future = _pending.get(key)
-            if future is None:
-                future = Future()
-                _pending[key] = future
-                if ask is None:  # the real dialog says when it is on the screen (fakes do not)
-                    _opening.add(key)
-                threading.Thread(
-                    target=_dialog,
-                    args=(app, action, future, ask or _ask_person),
-                    name="winhand-approval",
-                    daemon=True,
-                ).start()
+    asked_new = asked_open = False
+    while True:
+        need = None
+        with _lock:  # deciding and opening the dialog at once: an answer cannot slip in between
+            state = _status(key, app.console)
+            left = _denied_left(key)
+            future = None
+            if state == "ask":
+                future = _pending.get(key)
+                if future is not None:
+                    if before is not None and not (asked_new or asked_open):
+                        need = False
+                elif before is not None and not asked_new:
+                    need = True
+                else:
+                    future = Future()
+                    _pending[key] = future
+                    if ask is None:  # the real dialog says when it is on the screen (fakes do not)
+                        _opening.add(key)
+                    threading.Thread(
+                        target=_dialog,
+                        args=(app, action, future, ask or _ask_person),
+                        name="winhand-approval",
+                        daemon=True,
+                    ).start()
+        if need is None:
+            break
+        before(need)  # may wait for the person: never under the lock
+        asked_new, asked_open = asked_new or need, True
     if state in ("always", "session"):
         return
     if state == "terminal":
@@ -527,6 +543,14 @@ def check(app: App, action: str, ask: Callable[[App, str, str | None], str] | No
         ) from None
     if answer in ("session", "always"):
         return
+    if answer == "stopped":  # the dialog's own process saw the stop keys before it showed itself
+        from . import desktop, presence
+
+        raise desktop.OwnerStopped(
+            f"the person at this computer pressed {presence.STOP_KEYS} to stop desktop actions while "
+            f"the dialog asking them to allow {app.label} was opening: it was not shown, they were "
+            f"not asked, nothing was sent ({action}). Ask them before going on"
+        )
     if answer == "deny":
         raise NotOperable(
             f"The person refused to let the AI operate {app.label}. Nothing was sent. Ask them in the "
