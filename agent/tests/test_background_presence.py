@@ -80,6 +80,9 @@ def test_a_background_step_inside_waits_for_nobody_and_nothing_leaks_out(monkeyp
         assert fresh == {"waited_for_owner_s": pytest.approx(1.0, abs=0.3)}
     presence.again("ui invoke")  # outside any action (a direct call): nothing left over to trip on
     assert presence._local.waited is False and presence._local.said is None
+    _person_typed(monkeypatch, clock, 4.0)
+    presence.again("ui set_value", background=False)  # waits a second there, and keeps no account of it
+    assert presence._local.left == presence.WAIT_S and presence._local.waited is False
 
 
 def test_what_the_checks_of_an_action_waited_adds_up_in_what_it_says(monkeypatch, clock):

@@ -267,10 +267,14 @@ def before(what: str, wait: bool = True, budget_s: float = WAIT_S, so_far: str =
     return {"waited_for_owner_s": round(waited, 1)} if waited >= POLL_S else {}
 
 
-def _give_way(what: str, wait: bool, so_far: str = "nothing was done") -> None:
+def _give_way(what: str, wait: bool, so_far: str = "nothing was done", shared: bool = True) -> None:
     """before(), out of the one share of waiting an action has (WAIT_S for all of its steps: each
     check waited that long by itself until the second review of 2026-12-12, so an action with four
-    checks could hold a call for 8 s), and what was waited is added to what the action says."""
+    checks could hold a call for 8 s), and what was waited is added to what the action says.
+    shared=False outside an action (a direct call): nothing to share, nothing kept."""
+    if not shared:
+        before(what, wait, WAIT_S, so_far)
+        return
     left = getattr(_local, "left", WAIT_S)
     waited = before(what, wait, left, so_far).get("waited_for_owner_s")
     if waited:
@@ -288,12 +292,13 @@ def again(what: str, background: bool | None = None, so_far: str = "nothing was 
     action that began in the background wait for the person from here on: the window was behind
     theirs when it began and is the one they work in now (until the second review of 2026-12-12 it
     was judged once, at the start)."""
+    inside = bool(getattr(_local, "depth", 0))
     waited = getattr(_local, "waited", False)
     if background is False and not waited:
         waited = True
-        if getattr(_local, "depth", 0):  # acting puts it back when the action ends
+        if inside:  # acting puts it back when the action ends
             _local.waited = True
-    _give_way(what, waited, so_far)
+    _give_way(what, waited, so_far, shared=inside)
 
 
 def wait_idle(timeout_s: float = IDLE_WAIT_S) -> dict:
