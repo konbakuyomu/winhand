@@ -163,6 +163,7 @@ def test_a_dialog_that_is_open_already_is_waited_for(monkeypatch, clock, program
     with pytest.raises(desktop.OwnerBusy, match="they were not asked to allow app.exe"):
         before(True)  # a new one would open under their hands
     monkeypatch.setitem(approvals._pending, "app.exe", Future())
+    monkeypatch.setattr(approvals, "WAIT_S", 0.05)  # nobody answers this dialog: not the real 40 s
     with presence.acting("ui invoke", background=True):
         with pytest.raises(approvals.NotOperable, match="a dialog is open"):  # waits for it, not for them
             desktop.require_operable(11, "控件操作：invoke")
