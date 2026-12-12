@@ -707,12 +707,14 @@ def _on_current_desktop(hwnd) -> bool:
 
 
 class _Held:
-    """What the guards on one top-level window share: how many there are, and what the first one
-    changed (WS_EX_NOACTIVATE added; whether the window was disabled before, None when untouched)."""
+    """What the guards on one top-level window share: how many there are, what the first one
+    changed (WS_EX_NOACTIVATE added; whether the window was disabled before, None when untouched),
+    and whether the changes are on the window (False: Windows did not take one)."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.count, self.added, self.disabled = 0, False, None
+        self.on = False
 
 
 # top-level window -> what its guards share. Kept for the life of the process: taking an entry out
@@ -720,6 +722,12 @@ class _Held:
 _held: dict[int, _Held] = {}
 _held_lock = threading.Lock()
 GUARD_WAIT_S = 5.0  # a guard waits this long for another one's changes to the same window
+NO_GUARD = (
+    "BACKGROUND_UNAVAILABLE: Windows did not take the change that keeps this window from coming to "
+    "the front while one of its controls is worked, and the window is behind another one; nothing "
+    "was done. window(action='focus') on it first (that waits for the person to be idle), then "
+    "this again"
+)
 
 
 class BackgroundGuard:
@@ -753,9 +761,15 @@ class BackgroundGuard:
             )
         try:
             if held.count:
-                held.count += 1  # another action's guard is on the window: it stays as that one made it
+                # Another action's guard is on the window: it stays as that one made it. One that
+                # Windows did not take let that action through because its window was in front; for
+                # this one it is no guard once the window is behind another. (It counted as one
+                # until the fourth review of 2026-12-12.)
+                if not held.on and not in_front(key):
+                    raise BackgroundUnavailable(NO_GUARD)
+                held.count += 1
             else:
-                held.added, held.disabled = False, None
+                held.added, held.disabled, held.on = False, None, False
                 try:
                     on = True
                     if _on_current_desktop(self.top):
@@ -771,14 +785,11 @@ class BackgroundGuard:
                     if not on and not in_front(key):
                         # Windows did not take a change, and the window is behind another: worked
                         # now, nothing keeps it from coming to the front. In front it has nothing to
-                        # take. (Until the third review of 2026-12-12 a change that did not take was
-                        # only not undone later: the action went on unguarded.)
-                        raise BackgroundUnavailable(
-                            "BACKGROUND_UNAVAILABLE: Windows did not take the change that keeps this "
-                            "window from coming to the front while one of its controls is worked; "
-                            "nothing was done. window(action='focus') on it first (that waits for the "
-                            "person to be idle), then this again"
-                        )
+                        # take: holds() looks again right before the control is worked. (Until the
+                        # third review of 2026-12-12 a change that did not take was only not undone
+                        # later: the action went on unguarded.)
+                        raise BackgroundUnavailable(NO_GUARD)
+                    held.on = on
                 except BaseException:
                     # Counted before the changes until the second review of 2026-12-12: a guard that
                     # failed here was never released, and every later one on the window took the
@@ -796,7 +807,17 @@ class BackgroundGuard:
             user32.SetWindowLongPtrW(self.top, GWL_EXSTYLE, style & ~WS_EX_NOACTIVATE)
         if held.disabled is not None:
             user32.EnableWindow(self.top, not held.disabled)
-        held.added, held.disabled = False, None
+        held.added, held.disabled, held.on = False, None, False
+
+    def holds(self) -> bool:
+        """Whether the window is still kept from coming to the front: the changes are on it, or it
+        is the one in front, which has nothing to take. Asked right before the control is worked
+        (uia._guarded): a guard Windows did not take let the action through while its window was in
+        front, and the call may have waited for its turn since, the person switched to another
+        window by now (not looked at again until the fourth review of 2026-12-12)."""
+        if not IS_WINDOWS or self.held is None:
+            return True
+        return self.held.on or in_front(int(getattr(self.top, "value", self.top) or 0))
 
     def release(self):
         if not IS_WINDOWS:
@@ -2287,12 +2308,13 @@ def _aims(
     if action == "type" and point is not None:  # type clicks there first: the text goes to that window
         return [("at", *point, f"点击 {point} 后{typed}")]
     aims: list[tuple] = []
-    if action == "keys" and keys and _uses_windows_key(keys):
-        aims.append(("shell", f"按键 {keys}"))
+    if action in ("keys", "hold_key") and keys and _uses_windows_key(keys):
+        # also held down (only pressed, until the fourth review of 2026-12-12)
+        aims.append(("shell", f"按键 {keys}" if action == "keys" else f"按住 {keys}"))
     if action in ("type", "keys"):  # keys go to the foreground window, wherever x, y point
         return [*aims, ("foreground", f"按键 {keys}" if action == "keys" else typed)]
     if action == "hold_key":
-        return [("foreground", f"按住 {keys}")]
+        return [*aims, ("foreground", f"按住 {keys}")]
     if action not in _MOUSE_WORDS:
         return []
     if point is None:
@@ -2350,6 +2372,70 @@ def _of_window(hwnd: int, top: int) -> bool:
 
 
 LAST_LOOKS = 3  # times an input action looks at where it goes before it gives up
+
+
+def _last_looks(action, point, end, keys, text, so_far: str) -> list[int]:
+    """The windows the input goes to, each one allowed (_check_target asks the person where it is
+    not yet), and still the ones it goes to once the stop keys and the person were looked at again.
+    Asking them can take as long as they take to answer (40 s), waiting for them to leave the
+    keyboard the rest of the action's 2 s: neither may be the last thing before the input goes out.
+    So after both, where the input goes is looked at once more, without waiting, and when that is
+    another window by now it starts over. (Until the second review of 2026-12-12 the stop keys
+    pressed while they were asked did not hold the input back; until the third, the wait for them
+    came after the windows were checked, and keys went to whatever window came to the front during
+    it.)"""
+    from . import presence
+
+    for _ in range(LAST_LOOKS):
+        checked = _check_target(action, point, end, keys, text)
+        presence.again(f"input {action}", so_far=so_far)
+        if _receivers(action, point, end, keys, text) == checked:
+            return checked
+    raise DesktopError(
+        f"the window the input would go to changed {LAST_LOOKS} times while it was checked; "
+        f"{so_far}. Take a new look (screenshot, window list), then try again"
+    )
+
+
+def _to_the_front_window(action: str, point) -> bool:
+    """Whether the input is keys or text, which go to the window in front wherever x and y point;
+    text typed at a point follows a click there and is judged when that click is out."""
+    return action in ("keys", "hold_key") or (action == "type" and point is None)
+
+
+def _refuse_elsewhere(action, point, checked: list[int], target: dict | None, expect, so_far: str) -> None:
+    """Nothing is sent when the input would go to another window than the one the caller named:
+    with window= (it gave that one's pixels, or types into it) or with expect (the top-level window
+    it found the point in: a control of it, text read in it). Judged by the kind of input. By
+    whether x and y came with it until the fourth review of 2026-12-12: keys given with a point
+    went by what lay at the point, not by the window in front, which they go to; a click without
+    one, which lands where the pointer is, went by nothing at all; and the pointer was moved to
+    text another window had come to lie on."""
+    if _to_the_front_window(action, point):
+        if target is not None and not in_front(target["hwnd"]):
+            # in front when it was brought there; another one may have come forward since
+            # (unchecked until the third review)
+            raise DesktopError(
+                "another window came to the front before the keys went out, and they go to the "
+                f"window in front; {so_far}. Take a new look (screenshot, window list), then try again"
+            )
+        return
+    if expect is not None:
+        mine = point is None or belongs_at(*point, expect)
+    elif target is not None and action not in ("move", "mouse_up"):
+        # The window that was checked: under the point, or under the pointer when no x and y were
+        # given. Any window there went until the third review. Not for letting a button go: one
+        # that is down comes up wherever a drag ends
+        mine = bool(checked) and _of_window(checked[0], target["hwnd"])
+    else:
+        return
+    if not mine:
+        where = f"at ({point[0]}, {point[1]})" if point is not None else "under the mouse pointer"
+        raise DesktopError(
+            f"another window is {where} now, where the input was to go; {so_far}. Take a new look "
+            "(screenshot, ui inspect), then try again; if the window there is the one you mean, "
+            "name that one or give screen coordinates"
+        )
 
 
 _INPUT_ACTIONS = (
@@ -2451,46 +2537,11 @@ def input_action(
                         drag_end = place(to_x, to_y)
                 # a click lands where the window shows (topmost, or simply uncovered) even when Windows
                 # keeps another one in front; keys and text need it in front
-                if not focused and (point is None or root_window_at(*point) != target["hwnd"]):
+                shows = point is not None and root_window_at(*point) == target["hwnd"]
+                if not focused and (_to_the_front_window(action, point) or not shows):
                     raise DesktopError("Windows refused to bring the window forward; nothing was sent")
-        # Asking the person to allow the program can take as long as they take to answer (40 s),
-        # waiting for them to leave the keyboard the rest of the action's 2 s: neither may be the
-        # last thing before the input goes out. So after both, where the input goes is looked at
-        # once more, without waiting, and when that is another window by now it starts over. (Until
-        # the second review of 2026-12-12 the stop keys pressed while they were asked did not hold
-        # the input back; until the third, the wait for them came after the windows were checked,
-        # and keys went to whatever window came to the front during it.)
-        for _ in range(LAST_LOOKS):
-            checked = _check_target(action, point, drag_end, keys, text)
-            presence.again(f"input {action}", so_far=so_far)
-            if _receivers(action, point, drag_end, keys, text) == checked:
-                break
-        else:
-            raise DesktopError(
-                f"the window the input would go to changed {LAST_LOOKS} times while it was checked; "
-                f"{so_far}. Take a new look (screenshot, window list), then try again"
-            )
-        if point is not None and action not in ("move", "mouse_up"):
-            # the window the caller found the point in: a control of it, text read in it (expect),
-            # or the one it gave the pixels of (window=; any window there went until the third
-            # review). Not for letting a button go: one that is down comes up wherever a drag ends
-            if expect is not None:
-                mine = belongs_at(*point, expect)
-            else:
-                mine = target is None or _of_window(root_window_at(*point), target["hwnd"])
-            if not mine:
-                raise DesktopError(
-                    f"another window is at ({point[0]}, {point[1]}) now, where the input was to go; "
-                    f"{so_far}. Take a new look (screenshot, ui inspect), then try again; if the "
-                    "window there is the one you mean, name that one or give screen coordinates"
-                )
-        elif target is not None and action in ("keys", "hold_key", "type") and not in_front(target["hwnd"]):
-            # window= names where the keys are meant to go: in front when it was brought there, and
-            # another one may have come forward since (unchecked until the third review)
-            raise DesktopError(
-                "another window came to the front before the keys went out, and they go to the "
-                f"window in front; {so_far}. Take a new look (screenshot, window list), then try again"
-            )
+        checked = _last_looks(action, point, drag_end, keys, text, so_far)
+        _refuse_elsewhere(action, point, checked, target, expect, so_far)
         done.update(said)
         if held:
             _send(*[_key(c) for c in held])
@@ -2498,7 +2549,30 @@ def input_action(
                 k for k, v in _MODIFIERS.items() if v in held and k not in ("control", "cmd")
             )
         try:
-            _act(action, point, drag_end, button, text, keys, amount, duration_s, repeat, done)
+            if action == "type" and point is not None:
+                # The click can bring another window to the front (a link, a launcher, a dialog of
+                # another program), and the text goes to the window in front: looked at like text
+                # typed without a point, the person asked where that program is not allowed yet.
+                # (Typed 100 ms after the click, whoever was in front by then, until the fourth
+                # review of 2026-12-12.)
+                _act("click", point, None, "left", None, None, amount, duration_s, 1, done)
+                time.sleep(0.1)
+                so_far = "the click went out, no text was typed"
+                for _ in range(8):  # the window the click activates may still be on its way to the front
+                    if user32.GetForegroundWindow():
+                        break
+                    time.sleep(0.05)
+                else:
+                    raise DesktopError(
+                        f"no window is in front after the click; {so_far}. Take a new look "
+                        "(screenshot, window list), then type without x and y"
+                    )
+                checked = _last_looks("type", None, None, None, text, so_far)
+                _refuse_elsewhere("type", None, checked, target, None, so_far)
+                done.update(said)
+                _act("type", None, None, button, text, None, amount, duration_s, repeat, done)
+            else:
+                _act(action, point, drag_end, button, text, keys, amount, duration_s, repeat, done)
         finally:
             if held:
                 _send(*[_key(c, up=True) for c in reversed(held)])
@@ -2551,10 +2625,7 @@ def _act(action, point, end, button, text, keys, amount, duration_s, repeat, don
     elif action == "type":
         if not text:
             raise DesktopError("type needs text")
-        if point:
-            _send(_move_event(*point), _mouse(0x0002), _mouse(0x0004))
-            time.sleep(0.1)
-        type_text(text)
+        type_text(text)  # at a point: input_action clicks there first, and looks again
     elif action == "keys":
         if not keys:
             raise DesktopError("keys needs a combination such as ctrl+s or a sequence like 'tab tab enter'")

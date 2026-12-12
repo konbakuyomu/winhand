@@ -77,6 +77,19 @@ def _nobody_at_this_machine(request, monkeypatch):
     monkeypatch.setattr(presence, "start", lambda: None)
 
 
+@pytest.fixture
+def no_guard(monkeypatch):
+    """For a test whose window is only a number. On Windows the real BackgroundGuard tries its
+    changes on that number, Windows takes none of them, and since the third review of 2026-12-12 an
+    action is refused then instead of going on unguarded: seven such tests failed there, and only
+    there (CI run 48913994478). Asked for by the tests that need it: the guard itself is tested
+    with a window Windows is simulated for, and on real windows in test_windows_scenarios.py."""
+    from winhand import desktop
+
+    monkeypatch.setattr(desktop.BackgroundGuard, "apply", lambda self: None)
+    monkeypatch.setattr(desktop.BackgroundGuard, "release", lambda self: None)
+
+
 @pytest.fixture(autouse=True)
 def _no_local_mcp_left_over(monkeypatch):
     """Each test starts without the local MCP servers an earlier test's app registered."""

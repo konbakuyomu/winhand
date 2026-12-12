@@ -139,6 +139,11 @@ NO_ANSWER = (
     "the program did not answer UI Automation in time (it may be busy, hung, or showing a dialog "
     "it opened); an action may still have taken effect: look before repeating it"
 )
+CALLED_OFF = (
+    "the program did not answer UI Automation in time when its control was asked what it offers "
+    "(it may be busy or hung); the action was called off before the control was worked: nothing "
+    "was done. Try again once the program answers"
+)
 # UI Automation's own error codes share their numbers with unrelated COM errors, so Windows' message
 # texts for them are misleading ("An event was unable to invoke any of the subscribers")
 _HRESULTS = {
@@ -383,7 +388,12 @@ def _pattern(element, pattern_id, interface):
     return unknown.QueryInterface(interface) if unknown else None
 
 
-def _act(element, verb: str, value: str | None) -> str | None:
+def _act(element, verb: str, value: str | None, before=None) -> str | None:
+    """before: called once the control's pattern is in hand, right before the method that changes
+    something; what it raises is the answer and the control is not worked. Getting the pattern asks
+    the program, which can take as long as it takes to answer: a look made before that (as until
+    the fourth review of 2026-12-12) could be seconds old by the time the control was worked."""
+    ready = before or (lambda: None)
     m, _ = _automation()
     invoke = (m.UIA_InvokePatternId, m.IUIAutomationInvokePattern)
     toggle = (m.UIA_TogglePatternId, m.IUIAutomationTogglePattern)
@@ -398,6 +408,7 @@ def _act(element, verb: str, value: str | None) -> str | None:
         ):
             pattern = _pattern(element, *spec)
             if pattern:
+                ready()
                 getattr(pattern, method)()
                 return done
         return None
@@ -412,65 +423,113 @@ def _act(element, verb: str, value: str | None) -> str | None:
         pattern = _pattern(element, *spec)
         if not pattern:
             return None
+        ready()
         getattr(pattern, method)()
         return done
     if verb == "set_value":
         pattern = _pattern(element, m.UIA_ValuePatternId, m.IUIAutomationValuePattern)
         if not pattern:
             return None
+        ready()
         pattern.SetValue(value or "")
         return "value set"
     if verb == "focus":
+        ready()
         element.SetFocus()
         return "focused"
     return None
 
 
-def _guarded(hwnd, fn, *args, timeout):
+class _Step:
+    """Where one action is between asking the control what it offers and working it. The caller and
+    the UI Automation thread settle here what happened when the answer does not come in time:
+    either the control was reached first, and the action may have taken effect, or the caller gave
+    up first, and then the control is never worked."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.state = "asking"  # then "working" or "given up", whichever comes first
+
+    def reach(self) -> bool:
+        with self.lock:
+            if self.state == "asking":
+                self.state = "working"
+            return self.state == "working"
+
+    def give_up(self) -> bool:
+        """True when the control was not reached, and now never will be."""
+        with self.lock:
+            if self.state == "asking":
+                self.state = "given up"
+            return self.state == "given up"
+
+
+def _guarded(hwnd, fn, *args, timeout, check=None):
+    """fn(*args, before) on the UI Automation thread, under the guard on hwnd's window. fn calls
+    `before` right before the method that changes something (_act). There, in this order: the guard
+    still holds (desktop.BackgroundGuard.holds); the caller's last look (check), whose refusal is
+    the answer; and nobody gave up on the call meanwhile. A call that timed out before it got there
+    is called off and says nothing was done: until the fourth review of 2026-12-12 it went on once
+    the program answered, after the caller had been told and whatever the person had done since."""
     g = desktop.BackgroundGuard(hwnd) if hwnd is not None else None
+    step = _Step()
+
+    def before() -> None:
+        if g is not None and not g.holds():
+            raise desktop.BackgroundUnavailable(desktop.NO_GUARD)
+        if check is not None:
+            check()  # raises: nothing was done
+        if not step.reach():
+            raise NoAnswer(CALLED_OFF)  # nobody waits for this call any more
+
     if g is not None:
         g.apply()
     deferred = False
     try:
-        return call(fn, *args, timeout=timeout)
+        return call(fn, *args, before, timeout=timeout)
     except NoAnswer as exc:
-        if g is not None and getattr(exc, "started", True):  # one that never started holds nothing
+        started = getattr(exc, "started", True)
+        if g is not None and started:  # one that never started holds nothing
             deferred = True
             exc.future.add_done_callback(lambda _f: g.release())
             timer = threading.Timer(GUARD_CAP_S, g.release)
             timer.daemon = True
             timer.start()
+        if started and step.give_up():
+            called_off = NoAnswer(CALLED_OFF)
+            called_off.future, called_off.started = getattr(exc, "future", None), False
+            raise called_off from None
         raise
     finally:
         if g is not None and not deferred:
             g.release()
 
 
-def _act_after(check, element, verb: str, value: str | None) -> str | None:
-    if check is not None:
-        check()  # raises: nothing was done
-    return _act(element, verb, value)
-
-
 def act(
     element, verb: str, value: str | None = None, timeout: float = TIMEOUT_S, hwnd=None, check=None
 ) -> str | None:
     """Operate the element through its UI Automation pattern; None when it offers none for verb.
-    check: called on the UI Automation thread right before, with the guard on; what it raises is
-    the answer and the element is not touched. The caller looked before it came here, but putting
-    the guard on can wait for another action on the window (desktop.GUARD_WAIT_S) and the call for
-    its turn on this thread (nothing looked again until the third review of 2026-12-12)."""
-    return _guarded(hwnd, _act_after, check, element, verb, value, timeout=timeout)
+    check: called on the UI Automation thread with the guard on, right before the method that
+    changes something; what it raises is the answer and the element is not worked. The caller
+    looked before it came here, but putting the guard on can wait for another action on the window
+    (desktop.GUARD_WAIT_S), the call for its turn on this thread, and the program to say what the
+    control offers (nothing looked again until the third review of 2026-12-12; before the program
+    was asked, not after, until the fourth). A NoAnswer with started False did nothing: the call
+    never began, or was called off before the control was worked."""
+    return _guarded(hwnd, _act, element, verb, value, timeout=timeout, check=check)
 
 
-def _scroll_into_view(element) -> list[int] | None:
+def _scroll_into_view(element, before=None) -> list[int] | None:
     m, _ = _automation()
     pattern = _pattern(element, m.UIA_ScrollItemPatternId, m.IUIAutomationScrollItemPattern)
     if pattern:
+        if before is not None:
+            before()
         pattern.ScrollIntoView()
     return _rect(element.GetCurrentPropertyValue(m.UIA_BoundingRectanglePropertyId))
 
 
-def scroll_into_view(element, hwnd=None) -> list[int] | None:
-    """Scroll an element into view where it can; its rectangle afterwards."""
-    return _guarded(hwnd, _scroll_into_view, element, timeout=TIMEOUT_S)
+def scroll_into_view(element, hwnd=None, check=None) -> list[int] | None:
+    """Scroll an element into view where it can; its rectangle afterwards. check: as for act (it
+    scrolled without a last look until the fourth review of 2026-12-12)."""
+    return _guarded(hwnd, _scroll_into_view, element, timeout=TIMEOUT_S, check=check)

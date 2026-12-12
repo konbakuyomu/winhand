@@ -202,9 +202,13 @@ Quick rules
   forward or the input goes out (the first use of a program asks the person in between, which can
   take 40 s). Input goes only to a window that was checked: when another one is in front or at the
   point by then, that one is checked first, and input for a named window (window=, a control's
-  click) is not sent to any other. A background action is judged again then too, and once more
-  right before the control is worked: it gives way when its window has become the one they work in
-  meanwhile. Then do
+  click) is not sent to any other: keys and text go by the window in front, the mouse by the one
+  at the point, or under the pointer without x and y. input type with x and y clicks, then checks
+  the window in front again before the text ("the click went out, no text was typed" when the
+  click brought another one forward that may not have it). A background action is judged again
+  then too, and once more right before the control is worked: it gives way when its window has
+  become the one they work in meanwhile. When the program does not answer in time before its
+  control was worked, the action is called off and nothing was done; it is not done later. Then do
   what needs no foreground, or wait with
   window(action='wait', state='owner_idle'), or ask them; do not retry in a loop. After they press
   Ctrl+Alt+Shift+Backspace desktop actions are refused for a minute: ask them before going on. A

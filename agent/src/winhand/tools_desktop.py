@@ -741,7 +741,7 @@ def _act_in_place(
     message), under BackgroundGuard: no focus taken, no pointer moved. None when the control offers
     no such way. guarded=False for focus, which is done in the window in front: the guard would
     keep the focus out. check: the caller's last look (_last_look), run with the guard on, right
-    before each way is tried; what it raises is the answer and nothing was done."""
+    before each way works the control; what it raises is the answer and nothing was done."""
     done = None
     guard = desktop.background if guarded else (lambda _hwnd: contextlib.nullcontext())
     look = check or (lambda: None)
@@ -769,8 +769,9 @@ def _act_in_place(
                 check=check,
             )
         except uia.NoAnswer as exc:
-            # one that never started (it waited behind another call) sent nothing: "sent" was said
-            # of it too until the third review of 2026-12-12
+            # One that never started (it waited behind another call) sent nothing: "sent" was said
+            # of it too until the third review of 2026-12-12. Nor did one that was called off while
+            # the program was still asked what the control offers (the fourth).
             if not handler or not getattr(exc, "started", True):
                 raise
             # the program is still in the control's handler, typically a dialog it opened
@@ -992,7 +993,8 @@ def _ui_act(
         and target.get("_element") is not None
         and "ScrollItem" in (target.get("patterns") or ())
     ):
-        rect = uia.scroll_into_view(target["_element"], hwnd=hwnd) or rect  # a list row out of sight
+        # a list row out of sight
+        rect = uia.scroll_into_view(target["_element"], hwnd=hwnd, check=_last_look(w, action)) or rect
     if not done and action == "click" and rect:
         left, top, width, height = rect
         cx, cy = left + width // 2, top + height // 2

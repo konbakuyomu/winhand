@@ -133,6 +133,7 @@ async def test_ui_acts_on_the_element_it_just_read(monkeypatch):
     assert done["verified"] is True and done["element"]["expanded"] == "Expanded"
 
 
+@pytest.mark.usefixtures("no_guard")
 async def test_classic_buttons_get_a_posted_click_that_a_modal_dialog_cannot_hold_up(monkeypatch):
     _fake_window(monkeypatch)
     button = {"index": 0, "type": "Pane", "name": "Browse...", "automation_id": "", "hwnd": 77, "enabled": True,
@@ -185,6 +186,7 @@ async def test_com_errors_become_plain_errors(monkeypatch):
         uia.call(odd)
 
 
+@pytest.mark.usefixtures("no_guard")
 async def test_ui_falls_back_to_powershell(monkeypatch):
     _fake_window(monkeypatch)
 
@@ -291,7 +293,7 @@ async def test_scrolls_a_row_into_view_before_clicking_it(monkeypatch):
          "rect": None, "offscreen": True, "patterns": ["ScrollItem"], "_runtime_id": [5], "_element": element},
     ]})  # fmt: skip
     monkeypatch.setattr(
-        uia, "scroll_into_view", lambda e, hwnd=None: [100, 200, 50, 20] if e is element else None
+        uia, "scroll_into_view", lambda e, hwnd=None, check=None: [100, 200, 50, 20] if e is element else None
     )
     monkeypatch.setattr(td.desktop, "window_action", lambda *a, **k: {})
     monkeypatch.setattr(td.desktop, "input_action", lambda *a, **k: clicks.append(a) or {})

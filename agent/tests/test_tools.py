@@ -317,6 +317,7 @@ async def test_secret_dialog_masks_echo_in_results_screen_and_log(manager, fake_
     assert secret not in clean(session.buffer.log_path.read_text(encoding="utf-8"))
 
 
+@pytest.mark.usefixtures("no_guard")
 @pytest.mark.parametrize(
     "outcome,verified",
     [("changed", True), ("unchanged", False), ("replaced", None), ("closed", None), ("unreadable", None)],

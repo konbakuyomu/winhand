@@ -48,8 +48,13 @@ def desk(monkeypatch):
     fake = types.SimpleNamespace(
         GetForegroundWindow=lambda: d.front,
         GetWindow=lambda hwnd, which: d.owners.get(getattr(hwnd, "value", hwnd), 0),
+        GetCursorPos=lambda here: 1,  # the pointer: at (0, 0), over the window `at`
     )
     monkeypatch.setattr(desktop, "user32", fake, raising=False)
+    # No menus open. On Windows the real one went on to user32 calls this desk does not have (CI
+    # run 48913994478: AttributeError in the test of a click for a named window), on Linux it
+    # answers [] by itself.
+    monkeypatch.setattr(desktop, "menus_of", lambda top: [])
     monkeypatch.setattr(desktop, "window_at", lambda x, y: d.at, raising=False)
     monkeypatch.setattr(desktop, "root_window_at", lambda x, y: d.at)
     monkeypatch.setattr(desktop, "in_front", lambda hwnd: d.front == hwnd)
@@ -293,22 +298,57 @@ async def test_the_stop_keys_pressed_while_the_call_waited_leave_the_control_alo
     assert "to stop desktop actions; nothing was done (ui set_value)" in stopped["error"] and acts == []
 
 
-def test_the_last_look_is_taken_on_the_ui_automation_thread_before_the_element(monkeypatch):
+class _Element:
+    """A control as UI Automation hands it out, offering every pattern: `order` gets what was asked
+    of it, and `asking` runs while the program is asked what the control offers."""
+
+    def __init__(self, order, asking=lambda: None):
+        self.order, self.asking = order, asking
+
+    def GetCurrentPattern(self, pattern_id):
+        self.order.append("asked")
+        self.asking()
+        return self
+
+    def QueryInterface(self, interface):
+        return self
+
+    def GetCurrentPropertyValue(self, property_id):
+        return None
+
+    def __getattr__(self, method):  # Invoke, Toggle, SetValue, SetFocus, ScrollIntoView ...
+        return lambda *args: self.order.append(method)
+
+
+def _uia_thread(monkeypatch):
+    """winhand's UI Automation thread with Windows' own part taken out: uia._act and
+    uia._scroll_into_view run as they are, on a control like _Element."""
     monkeypatch.setattr(desktop, "IS_WINDOWS", True)
     monkeypatch.setattr(uia, "_enter_apartment", lambda: None)
     monkeypatch.setattr(uia, "_worker", None)
+    names = ("Invoke", "Toggle", "SelectionItem", "ExpandCollapse", "Value", "ScrollItem")
+    module = types.SimpleNamespace(
+        UIA_BoundingRectanglePropertyId=0,
+        **{f"UIA_{name}PatternId": name for name in names},
+        **{f"IUIAutomation{name}Pattern": name for name in names},
+    )
+    monkeypatch.setattr(uia, "_automation", lambda: (module, None))
+
+
+def test_the_last_look_is_taken_on_the_ui_automation_thread_before_the_element(monkeypatch):
+    _uia_thread(monkeypatch)
     order = []
-    monkeypatch.setattr(uia, "_act", lambda element, verb, value: order.append("act") or "invoked")
     look = lambda: order.append(threading.current_thread().name)  # noqa: E731
-    assert uia.act(object(), "invoke", check=look) == "invoked"
-    assert order == ["winhand-uia", "act"]
+    assert uia.act(_Element(order), "invoke", check=look) == "invoked"
+    assert order == ["asked", "winhand-uia", "Invoke"]
+    order.clear()
 
     def stopped():
         raise desktop.OwnerStopped("the person at this computer pressed the stop keys")
 
     with pytest.raises(desktop.OwnerStopped):
-        uia.act(object(), "invoke", check=stopped)
-    assert order == ["winhand-uia", "act"]  # the element was not touched
+        uia.act(_Element(order), "invoke", check=stopped)
+    assert order == ["asked"]  # the element was not worked
 
 
 def test_every_way_to_work_a_control_looks_first_with_the_guard_on(monkeypatch):
@@ -363,8 +403,11 @@ def test_a_call_that_never_started_is_told_from_one_the_program_still_handles(mo
     let_go.set()
     first.join(2)
     assert queued.value.started is False and ran == []
+    # The call above left a new thread to be made. It is made and has answered once before the slow
+    # call goes in: given 50 ms from nothing, a busy machine could cancel that one unstarted too.
+    assert uia.call(lambda: "up", timeout=5) == "up"
     with pytest.raises(uia.NoAnswer, match="an action may still have taken effect") as slow:
-        uia.call(time.sleep, 0.3, timeout=0.05)
+        uia.call(time.sleep, 0.6, timeout=0.2)
     assert slow.value.started is True
 
 
