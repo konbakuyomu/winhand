@@ -128,6 +128,8 @@ CUA 驱动（trycua/cua 的 Windows 驱动，MIT）在主人电脑上，后台�
 - 拖出标签组 300 毫秒内撤权。
 - 跨站导航要另批；同源新开的标签页自动入组。
 - 不连主人整个浏览器的远程调试：Chrome 136 起默认目录不认 `--remote-debugging-port`；Chrome 144 起的开关会连上整个浏览器，每次连接都弹窗，还一直有横幅。
+- **12-12 补（主人还没确认）**：动手写之前先验证微软 Playwright 1.66 自带的扩展（`packages/extension`：每个客户端一个标签组、拖进拖出、`--background`）。它的 `design.md` 写明客户端能读整个配置的 cookie，默认还会把浏览器切到前台，所以不能直接用；能可靠去掉读 cookie 的能力就用它，去不掉就照上面自写。排在五件事之后。
+- **12-12 补**：AI 自己另开页面干活的网页任务不归这个扩展管：公开网页在云端会话的容器里做，要主人网络或要登录的用本机独立配置的 Playwright，ego lite 只是「主人要看着或接手」那一格的候选。依据和否掉的方案见 [web-tasks-route](../../../.agents/notes/proposed/feature/2026-12-12-web-tasks-route.md)。
 
 ### 质量约束
 

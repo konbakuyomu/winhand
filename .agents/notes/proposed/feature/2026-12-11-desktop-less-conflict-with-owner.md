@@ -79,6 +79,7 @@ Status: proposed
 - [windows-control-own-backend](../../implemented/architecture/2026-11-24-windows-control-own-backend.md)：部分重叠。「自己写、不接 CUA 驱动」不变；这次改它的两处：`window` 的 move 和 minimize 不再让路，「工具契约」「控制会话」的顺序重排。它写的「不在后台发组合键」这次复核后维持。
 - [desktop-gives-way-to-owner](../../implemented/feature/2026-11-01-desktop-gives-way-to-owner.md)：部分重叠。让路的规则还在，这次提议换它的输入来源，并把「等 10 秒」改成快速返回。落地时原地更新那一篇的事实。
 - [desktop-ui-redesign](../../implemented/feature/2026-11-25-desktop-ui-redesign.md)：无关。接管的横幅以后会用到桌面端，届时再互链。
+- [web-tasks-route](2026-12-12-web-tasks-route.md)（12-12 加）：部分重叠。主人 12-12 又转来一条推荐 Cua 和 ego lite 的帖子；那一篇维持这里「不改用 CUA 驱动」的结论和五件事的顺序，另外定了网页任务走哪条路、浏览器扩展先验证微软现成的。
 
 ## Alternatives considered
 
