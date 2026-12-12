@@ -506,7 +506,6 @@ def wait_control(
     element = None
     title = None
     problem = None  # the latest reading error while the window was there
-    allowed: set[int] = set()
     while True:
         unknown = False
         try:
@@ -517,11 +516,11 @@ def wait_control(
         if w is not None:
             if w.get("admin"):
                 raise desktop.admin_error(w)
-            if w["hwnd"] not in allowed:
-                # a password manager's control text is as private as its picture: this answers with
-                # the control it waited for (unasked until the second review of 2026-12-12)
-                desktop.require_capture(w, "读取控件（等待控件状态）")
-                allowed.add(w["hwnd"])
+            # a password manager's control text is as private as its picture: this answers with
+            # the control it waited for (unasked until the second review of 2026-12-12). Before
+            # every reading: what they allowed can end, or be taken back, during a wait of 40 s
+            # (asked once per window until the third review); while it holds, nobody is asked
+            desktop.require_capture(w, "读取控件（等待控件状态）")
             title = w["title"]
             try:
                 found = match_controls(inspect(w["hwnd"]), name, automation_id, control_type)
@@ -736,14 +735,16 @@ def _ui_inspect(
 
 
 def _act_in_place(
-    hwnd: int, target: dict, action: str, value: str | None, guarded: bool = True
+    hwnd: int, target: dict, action: str, value: str | None, guarded: bool = True, check=None
 ) -> str | None:
     """The action through the control itself (a posted click, its UI Automation pattern, a window
     message), under BackgroundGuard: no focus taken, no pointer moved. None when the control offers
     no such way. guarded=False for focus, which is done in the window in front: the guard would
-    keep the focus out."""
+    keep the focus out. check: the caller's last look (_last_look), run with the guard on, right
+    before each way is tried; what it raises is the answer and nothing was done."""
     done = None
     guard = desktop.background if guarded else (lambda _hwnd: contextlib.nullcontext())
+    look = check or (lambda: None)
     patterns = set(target.get("patterns") or ())
     can = action == "focus" or patterns & _VERB_PATTERNS.get(action, set())
     if (
@@ -754,6 +755,7 @@ def _act_in_place(
         # a posted click: UI Automation's Invoke waits while the button's handler runs,
         # all the time a modal dialog it opens stays open
         with desktop.background(hwnd):
+            look()
             done = desktop.native_act(target, action, value)
     if not done and target.get("_element") is not None and can:
         handler = action in ("invoke", "toggle", "select", "expand")
@@ -764,14 +766,18 @@ def _act_in_place(
                 value,
                 timeout=INVOKE_WAIT_S if handler else uia.TIMEOUT_S,
                 hwnd=hwnd if guarded else None,
+                check=check,
             )
-        except uia.NoAnswer:
-            if not handler:
+        except uia.NoAnswer as exc:
+            # one that never started (it waited behind another call) sent nothing: "sent" was said
+            # of it too until the third review of 2026-12-12
+            if not handler or not getattr(exc, "started", True):
                 raise
             # the program is still in the control's handler, typically a dialog it opened
             done = "sent; the program has not finished handling it (a dialog it opened may be waiting)"
     elif not done and target.get("uia_index") is not None and can:
         with guard(hwnd):
+            look()
             done = _run_uia(
                 hwnd, Mode="act", Index=target["uia_index"], ExpectName=target["_expect"],
                 ExpectId=",".join(map(str, target.get("_runtime_id", []))),
@@ -779,8 +785,35 @@ def _act_in_place(
             )["done"]  # fmt: skip
     if not done and target.get("native"):
         with desktop.background(hwnd):
+            look()
             done = desktop.native_act(target, action, value)
     return done
+
+
+def _last_look(w: dict, action: str, so_far: str = "nothing was done"):
+    """What _act_in_place runs right before it works the control, with the guard on and, through UI
+    Automation, on that thread: the stop keys, the person, and what shows of the window, without
+    waiting for anything. _ui_act looked before it came here; putting the guard on can wait for
+    another action on the window and the call for its turn on the UI Automation thread, and they may
+    have pressed the stop keys or switched to this window meanwhile (nothing looked again until the
+    third review of 2026-12-12). Made on the caller's thread: whether the action waited for the
+    person is known there."""
+    hwnd = w["hwnd"]
+    waited = presence.waits()
+
+    def look() -> None:
+        # An action in the background goes on while they use another window; in the one they work
+        # in by now it needs them away. No waiting here: the guard is on the window.
+        background = not waited and action not in _FOREGROUND_STEPS and desktop.background_ok(w)
+        presence.before(f"ui {action}", wait=not background, budget_s=0, so_far=so_far)
+        _refuse_hidden(w, action)
+        if action == "focus" and not desktop.in_front(hwnd):
+            raise desktop.OwnerBusy(
+                "owner_active: another window came to the front before the control took the focus "
+                f"(the person switched to it?); it was left in front, {so_far}"
+            )
+
+    return look
 
 
 def _hidden_chromium(w: dict) -> str | None:
@@ -885,22 +918,32 @@ def _ui_act(
         behind = not desktop.in_front(hwnd)
         desktop.window_action(hwnd, "focus")
         brought = "; the window was brought to the front for it" if behind else ""
+        so_far = (
+            "the window was brought to the front, the control was not focused"
+            if behind
+            else "nothing was done"
+        )
+        # Bringing it forward took a moment, also when it was in front already (the check costs
+        # 200 ms): the stop keys and the person once more, then that it is still the one in front,
+        # in this order, because the first can wait. (Only for a window that was brought forward,
+        # and after the look at the front, until the third review of 2026-12-12.)
+        presence.again("ui focus", so_far=so_far)
         if not desktop.in_front(hwnd):  # SetFocus would pull it forward again, over the one they chose
             raise desktop.OwnerBusy(
                 "owner_active: another window came to the front right after this one was brought "
                 "forward (the person switched to it?); it was left in front and the control was not "
                 "focused"
             )
-        if brought:  # that took a moment: the stop keys and the person once more before the focus moves
-            presence.again(
-                "ui focus", so_far="the window was brought to the front, the control was not focused"
-            )
 
         def stays() -> str:  # said as it is when it is said, not as it was when the window came forward
             return brought + (", and stays there" if brought and desktop.in_front(hwnd) else "")
 
         try:
-            done = _act_in_place(hwnd, target, action, value, guarded=False)
+            done = _act_in_place(
+                hwnd, target, action, value, guarded=False, check=_last_look(w, action, so_far)
+            )
+        except (desktop.OwnerBusy, desktop.OwnerStopped):
+            raise  # they say what was done themselves
         except desktop.DesktopError as exc:
             if not brought:
                 raise
@@ -912,7 +955,7 @@ def _ui_act(
     elif action != "click":
         began = presence.mark()
         try:
-            done = _act_in_place(hwnd, target, action, value)
+            done = _act_in_place(hwnd, target, action, value, check=_last_look(w, action))
             if done and target.get("type") in _MENU_TYPES:
                 # Windows works a classic menu with real input of its own: winhand's then, not the
                 # person's. Only once the menu was worked: a refusal sent nothing
@@ -1088,81 +1131,88 @@ def _ui_steps(w: dict, steps: list[dict], verify_wait_s: float) -> dict:
     stopped = None
     refused = False
     shot_of = hwnd
-    for n, step in enumerate(steps, 1):
-        action = (step.get("action") or "").strip()
-        # By what is in front now, not when the steps began (until 2026-12-12): after a focus, keys or
-        # click step the window is the one in front, and a control worked in it lands in what the
-        # person does there, so it waits for them like real input. wait only reads.
-        background = action == "wait" or (action not in _FOREGROUND_STEPS and desktop.background_ok(w))
-        try:
-            # the stop keys end the steps here; a real click, keys and text wait for the person
-            with presence.acting(f"ui step {n} {action}", background=background):
-                if action in ("keys", "type"):
-                    text = step.get("value") or ""
-                    desktop.require_operable(hwnd, f"按键：{text[:40]}" if action == "keys" else "输入文字")
-                    try:
-                        desktop.window_action(hwnd, "focus")
-                    except (
-                        desktop.DesktopUnavailable,
-                        desktop.OwnerBusy,
-                        desktop.OwnerStopped,
-                        approvals.NotOperable,
-                    ):
-                        raise
-                    except desktop.DesktopError as exc:
-                        # typed anyway, it would go to whatever window is in front: the person's, perhaps
-                        raise desktop.DesktopError(f"blocked_before_input: {exc}; nothing was typed") from exc
-                    # window=: it is checked to be in front again right before the keys go out
-                    if action == "keys":
-                        done = desktop.input_action("keys", keys=text, window=hwnd)
+    with presence.one_call():  # the steps share one 2 s of waiting for the person
+        for n, step in enumerate(steps, 1):
+            action = (step.get("action") or "").strip()
+            # By what is in front now, not when the steps began (until 2026-12-12): after a focus, keys or
+            # click step the window is the one in front, and a control worked in it lands in what the
+            # person does there, so it waits for them like real input. wait only reads.
+            background = action == "wait" or (action not in _FOREGROUND_STEPS and desktop.background_ok(w))
+            try:
+                # the stop keys end the steps here; a real click, keys and text wait for the person
+                with presence.acting(f"ui step {n} {action}", background=background) as said:
+                    if action in ("keys", "type"):
+                        text = step.get("value") or ""
+                        desktop.require_operable(
+                            hwnd, f"按键：{text[:40]}" if action == "keys" else "输入文字"
+                        )
+                        try:
+                            desktop.window_action(hwnd, "focus")
+                        except (
+                            desktop.DesktopUnavailable,
+                            desktop.OwnerBusy,
+                            desktop.OwnerStopped,
+                            approvals.NotOperable,
+                        ):
+                            raise
+                        except desktop.DesktopError as exc:
+                            # typed anyway, it would go to whatever window is in front: the person's, perhaps
+                            raise desktop.DesktopError(
+                                f"blocked_before_input: {exc}; nothing was typed"
+                            ) from exc
+                        # window=: it is checked to be in front again right before the keys go out
+                        if action == "keys":
+                            done = desktop.input_action("keys", keys=text, window=hwnd)
+                        else:
+                            done = desktop.input_action("type", text=text, window=hwnd)
+                        front = done.get("foreground") if desktop.in_front(hwnd) else "another window"
+                        result = {"done": action, "foreground": front}
+                    elif action == "wait":
+                        result = wait_control(
+                            hwnd,
+                            step.get("name"),
+                            step.get("automation_id"),
+                            step.get("control_type"),
+                            step.get("value") or "exists",
+                            min(float(step.get("timeout_s") or 10), 20),
+                        )
+                    elif action in _UI_ACTIONS and action not in ("inspect", "wait"):
+                        result = _ui_act(
+                            w,
+                            action,
+                            name=step.get("name"),
+                            automation_id=step.get("automation_id"),
+                            control_type=step.get("control_type"),
+                            index=step.get("index"),
+                            value=step.get("value"),
+                            verify_wait_s=min(verify_wait_s, 2),
+                            ref=step.get("ref"),
+                        )
                     else:
-                        done = desktop.input_action("type", text=text, window=hwnd)
-                    front = done.get("foreground") if desktop.in_front(hwnd) else "another window"
-                    result = {"done": action, "foreground": front}
-                elif action == "wait":
-                    result = wait_control(
-                        hwnd,
-                        step.get("name"),
-                        step.get("automation_id"),
-                        step.get("control_type"),
-                        step.get("value") or "exists",
-                        min(float(step.get("timeout_s") or 10), 20),
-                    )
-                elif action in _UI_ACTIONS and action not in ("inspect", "wait"):
-                    result = _ui_act(
-                        w,
-                        action,
-                        name=step.get("name"),
-                        automation_id=step.get("automation_id"),
-                        control_type=step.get("control_type"),
-                        index=step.get("index"),
-                        value=step.get("value"),
-                        verify_wait_s=min(verify_wait_s, 2),
-                        ref=step.get("ref"),
-                    )
-                else:
-                    result = {
-                        "error": f"step action is one of {', '.join(a for a in _UI_ACTIONS if a != 'inspect')}, keys, type"
-                    }
-        except (desktop.DesktopError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-            result = {"error": str(exc)}
-            refused = isinstance(exc, (desktop.OwnerBusy, desktop.OwnerStopped, approvals.NotOperable))
-        results.append({"step": n, "action": action, **result})
-        if result.get("error"):
-            stopped = f"step {n} failed; the steps after it were not done"
-        elif result.get("matched") is False:
-            stopped = f"step {n}: the wait ran out; the steps after it were not done"
-        elif result.get("verified") is False:
-            stopped = f"step {n}: the control does not show the change; the steps after it were not done"
-        elif result.get("other_windows") and n < len(steps):
-            stopped = (
-                f"UNEXPECTED_DIALOG: during step {n} a window this one does not own opened (its title "
-                "and picture are not shown); the steps after it were not done"
-            )
-        if result.get("new_windows"):  # only the window's own: the picture never shows another
-            shot_of = result["new_windows"][0]["hwnd"]
-        if stopped:
-            break
+                        result = {
+                            "error": f"step action is one of {', '.join(a for a in _UI_ACTIONS if a != 'inspect')}, keys, type"
+                        }
+            except (desktop.DesktopError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                result = {"error": str(exc)}
+                refused = isinstance(exc, (desktop.OwnerBusy, desktop.OwnerStopped, approvals.NotOperable))
+            if not result.get("error"):
+                result = {**result, **said}  # how long it waited for the person, when it did
+            results.append({"step": n, "action": action, **result})
+            if result.get("error"):
+                stopped = f"step {n} failed; the steps after it were not done"
+            elif result.get("matched") is False:
+                stopped = f"step {n}: the wait ran out; the steps after it were not done"
+            elif result.get("verified") is False:
+                stopped = f"step {n}: the control does not show the change; the steps after it were not done"
+            elif result.get("other_windows") and n < len(steps):
+                stopped = (
+                    f"UNEXPECTED_DIALOG: during step {n} a window this one does not own opened (its title "
+                    "and picture are not shown); the steps after it were not done"
+                )
+            if result.get("new_windows"):  # only the window's own: the picture never shows another
+                shot_of = result["new_windows"][0]["hwnd"]
+            if stopped:
+                break
     out: dict = {
         "window": w["title"],
         "done": sum(1 for r in results if not r.get("error")),

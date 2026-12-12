@@ -113,13 +113,16 @@ def call(fn, *args, timeout: float = TIMEOUT_S):
             exc.future = future
         raise
     except FutureTimeout:
-        future.cancel()  # if it has not started, it never will
+        waiting = future.cancel()  # if it has not started, it never will
         worker.abandoned = True
         with _lock:
             if _worker is worker:
                 _worker = None  # that thread still waits on the program; the next call gets a new one
-        exc = NoAnswer(NO_ANSWER)
-        exc.future = future
+        # Told apart since the third review of 2026-12-12: a call that waited behind another one
+        # (two tool calls at once, the first held by a program that does not answer) was reported
+        # like one the program was still handling, "an action may still have taken effect".
+        exc = NoAnswer(NOT_STARTED if waiting else NO_ANSWER)
+        exc.future, exc.started = future, not waiting
         raise exc from None
     except Exception as exc:  # noqa: BLE001 - COM errors: the control went away, is disabled ...
         error = explain(exc)
@@ -128,6 +131,10 @@ def call(fn, *args, timeout: float = TIMEOUT_S):
         raise error from exc
 
 
+NOT_STARTED = (
+    "winhand's UI Automation thread was still held by an earlier call (a program that does not "
+    "answer it); this one never started and nothing was done. Try again"
+)
 NO_ANSWER = (
     "the program did not answer UI Automation in time (it may be busy, hung, or showing a dialog "
     "it opened); an action may still have taken effect: look before repeating it"
@@ -427,7 +434,7 @@ def _guarded(hwnd, fn, *args, timeout):
     try:
         return call(fn, *args, timeout=timeout)
     except NoAnswer as exc:
-        if g is not None:
+        if g is not None and getattr(exc, "started", True):  # one that never started holds nothing
             deferred = True
             exc.future.add_done_callback(lambda _f: g.release())
             timer = threading.Timer(GUARD_CAP_S, g.release)
@@ -439,9 +446,21 @@ def _guarded(hwnd, fn, *args, timeout):
             g.release()
 
 
-def act(element, verb: str, value: str | None = None, timeout: float = TIMEOUT_S, hwnd=None) -> str | None:
-    """Operate the element through its UI Automation pattern; None when it offers none for verb."""
-    return _guarded(hwnd, _act, element, verb, value, timeout=timeout)
+def _act_after(check, element, verb: str, value: str | None) -> str | None:
+    if check is not None:
+        check()  # raises: nothing was done
+    return _act(element, verb, value)
+
+
+def act(
+    element, verb: str, value: str | None = None, timeout: float = TIMEOUT_S, hwnd=None, check=None
+) -> str | None:
+    """Operate the element through its UI Automation pattern; None when it offers none for verb.
+    check: called on the UI Automation thread right before, with the guard on; what it raises is
+    the answer and the element is not touched. The caller looked before it came here, but putting
+    the guard on can wait for another action on the window (desktop.GUARD_WAIT_S) and the call for
+    its turn on this thread (nothing looked again until the third review of 2026-12-12)."""
+    return _guarded(hwnd, _act_after, check, element, verb, value, timeout=timeout)
 
 
 def _scroll_into_view(element) -> list[int] | None:

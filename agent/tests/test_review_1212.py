@@ -315,7 +315,7 @@ class _Menus:
         return 0  # no caption
 
     def GetWindow(self, hwnd, relation):
-        return self.owners.get(hwnd)
+        return self.owners.get(getattr(hwnd, "value", hwnd))
 
     def EnumWindows(self, each, _):
         return all(each(hwnd, 0) for hwnd in (40, 41, 42, 50, 60, 5, 6, 20))

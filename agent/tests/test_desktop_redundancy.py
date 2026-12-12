@@ -117,7 +117,9 @@ async def test_ui_acts_on_the_element_it_just_read(monkeypatch):
     monkeypatch.setattr(uia, "snapshot", snapshot)
     monkeypatch.setattr(uia, "refresh", refresh)
     monkeypatch.setattr(
-        uia, "act", lambda e, verb, value=None, timeout=0, hwnd=None: acted.append((e, verb)) or "expanded"
+        uia,
+        "act",
+        lambda e, verb, value=None, timeout=0, hwnd=None, check=None: acted.append((e, verb)) or "expanded",
     )
     monkeypatch.setattr(td, "_run_uia", lambda *a, **k: pytest.fail("the PowerShell script must not run"))
     async with Client(build_server(Config())) as client:
@@ -225,7 +227,7 @@ async def test_a_dialog_opened_by_invoke_does_not_hold_up_the_call(monkeypatch):
     monkeypatch.setattr(uia, "refresh", lambda e: None)
     timeouts = []
 
-    def act(e, verb, value=None, timeout=uia.TIMEOUT_S, hwnd=None):
+    def act(e, verb, value=None, timeout=uia.TIMEOUT_S, hwnd=None, check=None):
         timeouts.append(timeout)
         raise uia.NoAnswer(uia.NO_ANSWER)
 
@@ -468,7 +470,7 @@ async def test_ui_does_not_guess_between_controls_of_the_same_name(monkeypatch):
     monkeypatch.setattr(uia, "refresh", lambda e: None)
     acted = []
     monkeypatch.setattr(
-        uia, "act", lambda e, verb, value=None, timeout=0, hwnd=None: acted.append(e) or "invoked"
+        uia, "act", lambda e, verb, value=None, timeout=0, hwnd=None, check=None: acted.append(e) or "invoked"
     )
     async with Client(build_server(Config())) as client:
         ambiguous = (

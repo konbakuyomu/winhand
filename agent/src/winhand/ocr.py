@@ -344,7 +344,7 @@ def act(
     # is typing), and before the text is looked for, which shows a minimized window for a moment
     # (desktop.peek; until the second review of 2026-12-12 it was shown first, for a click that was
     # then refused).
-    with presence.acting(f"ocr {action}"):
+    with presence.acting(f"ocr {action}") as said:
         found = find(text, target["hwnd"] if target else None, monitor, region, language)
         if not found["matches"]:
             return {**found, "error": f"{text!r} is not on the screen there; nothing was clicked"}
@@ -365,6 +365,10 @@ def act(
         if target is not None:
             expect = target["hwnd"]
             if action != "move":  # clicking operates the program: its approval first, then to the front
+                # reading the text took a moment: no dialog is put before someone who came back
+                # to the keyboard meanwhile (looked at only after it, until the third review of
+                # 2026-12-12)
+                presence.again(f"ocr {action}", so_far="nothing was clicked")
                 desktop.require_operable(expect, f"按文字点击「{text}」")
                 try:
                     desktop.window_action(expect, "focus")
@@ -384,7 +388,7 @@ def act(
                 )
         # expect: what lies at the spot is looked at once more inside, right before the click goes out
         done = desktop.input_action(_MOUSE[action], x, y, coordinates="screen", expect=expect)
-    out = {**found, "done": f"{action} at ({x}, {y})", "foreground": done.get("foreground")}
+    out = {**found, "done": f"{action} at ({x}, {y})", "foreground": done.get("foreground"), **said}
     if len(matches) > 1:
         out["index"] = index
     return out

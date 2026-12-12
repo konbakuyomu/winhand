@@ -41,7 +41,9 @@ def _opening(monkeypatch, window, *opened_windows, owned=()):
     monkeypatch.setattr(
         uia,
         "act",
-        lambda e, verb, value=None, timeout=0, hwnd=None: acted.append(verb) or opened.append(1) or "invoked",
+        lambda e, verb, value=None, timeout=0, hwnd=None, check=None: (
+            acted.append(verb) or opened.append(1) or "invoked"
+        ),
     )
     monkeypatch.setattr(uia, "refresh", lambda e: None)
     return acted

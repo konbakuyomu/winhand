@@ -53,6 +53,10 @@ class FakeUser32:
         previous, self.disabled = self.disabled, not enabled
         return previous
 
+    def IsWindowEnabled(self, hwnd):
+        assert hwnd == 22
+        return not self.disabled
+
 
 @pytest.fixture
 def user32(monkeypatch):

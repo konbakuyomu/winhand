@@ -126,6 +126,7 @@ def typing_desk(monkeypatch):
         monkeypatch.setattr(desktop, name, lambda: None)
     monkeypatch.setattr(desktop, "to_screen", lambda x, y, coordinates: (int(x), int(y)))
     monkeypatch.setattr(desktop, "_check_target", lambda *a: None)
+    monkeypatch.setattr(desktop, "_receivers", lambda *a: None)  # the windows it looked at, still
     monkeypatch.setattr(desktop, "_title", lambda hwnd: "app", raising=False)
     monkeypatch.setattr(desktop, "time", types.SimpleNamespace(sleep=lambda s: None))
     monkeypatch.setattr(
@@ -245,17 +246,6 @@ async def test_waiting_for_a_control_of_a_password_manager_asks_first(monkeypatc
     assert step["screenshot"].startswith("no picture: the steps ended because the person")
 
 
-def test_a_wait_asks_once_for_a_window_it_keeps_reading(monkeypatch):
-    window = {"hwnd": 11, "title": "app", "process": "app.exe"}
-    monkeypatch.setattr(td.desktop, "find_window", lambda _: window)
-    asked = []
-    monkeypatch.setattr(td.desktop, "require_capture", lambda w, what: asked.append(w["hwnd"]))
-    readings = iter([[], [], [{"type": "Button", "name": "下一步", "enabled": True}]])
-    monkeypatch.setattr(td, "WAIT_POLL_S", 0)
-    out = td.wait_control("app", "下一步", None, None, "exists", 5, inspect=lambda hwnd: next(readings))
-    assert out["matched"] is True and asked == [11]
-
-
 # ------------------------------------------------------------------ the menu's input, when there was any
 
 
@@ -343,6 +333,9 @@ class _Window:
             raise OSError("the window went away")
         previous, self.disabled = self.disabled, not enabled
         return previous
+
+    def IsWindowEnabled(self, hwnd):
+        return not self.disabled
 
 
 @pytest.fixture

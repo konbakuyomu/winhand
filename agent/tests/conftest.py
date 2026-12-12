@@ -62,6 +62,22 @@ def _no_harmonia_of_this_machine(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _nobody_at_this_machine(request, monkeypatch):
+    """Simulated desktop tests never read when the mouse and keyboard of the machine running them
+    were last used, nor show the frame or register the stop keys there: a test that replaced one
+    way into presence and not another was decided by whoever typed while it ran (found in the third
+    review of 2026-12-12). Tests that need a person set the time themselves (_typed, _typing);
+    test_windows_scenarios.py drives the real desktop and keeps all of it."""
+    if request.node.path.name == "test_windows_scenarios.py":
+        return
+    from winhand import presence
+
+    monkeypatch.setattr(presence, "_last_input_tick", lambda: None)
+    monkeypatch.setattr(presence, "_show_border", lambda: None)
+    monkeypatch.setattr(presence, "start", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def _no_local_mcp_left_over(monkeypatch):
     """Each test starts without the local MCP servers an earlier test's app registered."""
     from winhand import local_mcp

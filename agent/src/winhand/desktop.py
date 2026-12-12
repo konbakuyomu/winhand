@@ -536,33 +536,54 @@ def _on_screen(x: int, y: int) -> bool:
     return bool(user32.MonitorFromPoint(wintypes.POINT(x, y), 0))  # MONITOR_DEFAULTTONULL
 
 
-def check_window_at(x: int, y: int, what: str = "") -> None:
-    """Refuse input aimed at a point whose window may not be operated (see require_operable)."""
+def window_at(x: int, y: int) -> int:
+    """The top-level window input aimed at a screen point would go to (0 when none is there);
+    refused for a point outside every screen."""
     if not _on_screen(x, y):  # Windows would move it to the nearest screen's edge, onto whatever is there
         raise DesktopError(
             f"({x}, {y}) is outside every screen; nothing was sent. Take a screenshot for coordinates."
         )
-    root = root_window_at(x, y)
+    return root_window_at(x, y)
+
+
+def check_window_at(x: int, y: int, what: str = "") -> int:
+    """Refuse input aimed at a point whose window may not be operated (see require_operable).
+    Returns that window (0 when none is there)."""
+    root = window_at(x, y)
     if root:
         require_operable(root, what or f"点击 ({x}, {y})")
+    return root
 
 
-def check_foreground(what: str = "") -> None:
-    """Refuse keys or text while a window that may not be operated has the keyboard."""
+def window_in_front() -> int:
+    """The window keys and text would go to; refused while there is none."""
     hwnd = user32.GetForegroundWindow()
     if not hwnd:  # Windows is between two windows: where the keys would go is unknown
         raise DesktopError(
             "no window is in front right now; nothing was sent. Bring one to the front "
             "(window action='focus') or click into it, then send the keys again."
         )
+    return int(getattr(hwnd, "value", hwnd))
+
+
+def check_foreground(what: str = "") -> int:
+    """Refuse keys or text while a window that may not be operated has the keyboard. Returns it."""
+    hwnd = window_in_front()
     require_operable(hwnd, what or "按键")
+    return hwnd
 
 
-def check_shell(what: str) -> None:
-    """Windows-key combinations go to the shell (explorer.exe, which owns the taskbar)."""
+def _taskbar() -> int:
     taskbar = user32.FindWindowW("Shell_TrayWnd", None)
+    return int(getattr(taskbar, "value", taskbar) or 0)
+
+
+def check_shell(what: str) -> int:
+    """Windows-key combinations go to the shell (explorer.exe, which owns the taskbar)."""
+    taskbar = _taskbar()
     if taskbar:
         require_operable(taskbar, what)
+    return taskbar
 
 
 def checks() -> list[dict]:
@@ -736,15 +757,28 @@ class BackgroundGuard:
             else:
                 held.added, held.disabled = False, None
                 try:
+                    on = True
                     if _on_current_desktop(self.top):
                         style = user32.GetWindowLongPtrW(self.top, GWL_EXSTYLE)
                         if not style & WS_EX_NOACTIVATE:
                             user32.SetWindowLongPtrW(self.top, GWL_EXSTYLE, style | WS_EX_NOACTIVATE)
-                            held.added = bool(
+                            on = held.added = bool(
                                 user32.GetWindowLongPtrW(self.top, GWL_EXSTYLE) & WS_EX_NOACTIVATE
                             )
                     if self.host in ("xaml", "chromium"):
                         held.disabled = bool(user32.EnableWindow(self.top, False))
+                        on = on and not user32.IsWindowEnabled(self.top)
+                    if not on and not in_front(key):
+                        # Windows did not take a change, and the window is behind another: worked
+                        # now, nothing keeps it from coming to the front. In front it has nothing to
+                        # take. (Until the third review of 2026-12-12 a change that did not take was
+                        # only not undone later: the action went on unguarded.)
+                        raise BackgroundUnavailable(
+                            "BACKGROUND_UNAVAILABLE: Windows did not take the change that keeps this "
+                            "window from coming to the front while one of its controls is worked; "
+                            "nothing was done. window(action='focus') on it first (that waits for the "
+                            "person to be idle), then this again"
+                        )
                 except BaseException:
                     # Counted before the changes until the second review of 2026-12-12: a guard that
                     # failed here was never released, and every later one on the window took the
@@ -1084,22 +1118,44 @@ def _thread_active(hwnd: int) -> int:
     return int(info.hwndActive or 0)
 
 
-def _menu_belongs(menu: int, root: int, in_front: bool) -> bool:
-    """Whether the classic menu in window `menu` (#32768) is open in the window whose owner chain
-    ends at `root`. Its own owner chain says so when it leads there, and says no when it leads to
-    another window that shows: the menu someone has open in a second window of the program. A menu
-    nothing owns, or one opened from a hidden helper window (Delphi), is the menu of the window its
-    thread is active in, and only while that window is the one in front; when that cannot be read,
-    of none (a real click is not sent on a guess)."""
-    owner = root_owner(menu)
-    if owner == root:
-        return True
-    if owner != menu and user32.IsWindowVisible(wintypes.HWND(owner)):
-        return False
+def _owns(top: int, hwnd: int) -> bool:
+    """Whether top-level window `top` owns hwnd, directly or through the windows in between (its
+    dialog, a dialog of that one)."""
+    for _ in range(16):  # an owner chain is a few windows long; a broken one must not loop
+        hwnd = int(user32.GetWindow(wintypes.HWND(hwnd), 4) or 0)  # GW_OWNER
+        if not hwnd or hwnd == top:
+            return bool(hwnd)
+    return False
+
+
+def _same_family(a: int, b: int) -> bool:
+    """A window and its dialogs: one of the two is the other, or owns it. Two windows that only
+    share an owner are not (the forms of a Delphi program, all owned by its hidden application
+    window): the same root owner made them one family where a menu was looked for, until the third
+    review of 2026-12-12."""
+    return a == b or _owns(a, b) or _owns(b, a)
+
+
+def _menu_belongs(menu: int, top: int, in_front: bool) -> bool:
+    """Whether the classic menu in window `menu` (#32768) is open in top-level window `top` or one
+    of its family (_same_family). The nearest window of its owner chain that shows says so: the
+    window it was opened in. A menu nothing owns, or one opened from a hidden helper window
+    (Delphi), is the menu of the window its thread is active in, and only while `top` or one of its
+    family is the one in front; when that cannot be read, of none (a real click is not sent on a
+    guess)."""
+    shown = menu
+    for _ in range(16):
+        shown = int(user32.GetWindow(wintypes.HWND(shown), 4) or 0)  # GW_OWNER
+        if not shown or user32.IsWindowVisible(wintypes.HWND(shown)):
+            break
+    else:
+        shown = 0
+    if shown:
+        return _same_family(shown, top)
     if not in_front:
         return False
     active = _thread_active(menu)
-    return bool(active) and root_owner(active) == root
+    return bool(active) and _same_family(active, top)
 
 
 def menus_of(top: int) -> list[int]:
@@ -1109,14 +1165,14 @@ def menus_of(top: int) -> list[int]:
     another of its own program is worked in the background (background_ok), that handed it the menu
     the person has open in the other one. And any menu of the process while the window was in front,
     until the second review of that day: also one that another window of the program provably
-    owned."""
+    owned. And a menu open in another form of a Delphi program, whose forms share a hidden owner,
+    until the third."""
     if not IS_WINDOWS:
         return []
     owner_pid = wintypes.DWORD()
     user32.GetWindowThreadProcessId(wintypes.HWND(top), ctypes.byref(owner_pid))
-    root = root_owner(top)
-    front = user32.GetForegroundWindow()
-    in_front = bool(front) and root_owner(front) == root
+    front = int(user32.GetForegroundWindow() or 0)
+    in_front = bool(front) and _same_family(front, top)
     found: list[int] = []
 
     def callback(hwnd, _):
@@ -1130,7 +1186,7 @@ def menus_of(top: int) -> list[int]:
         caption = user32.GetWindowLongW(hwnd, -16) & 0x00C00000 == 0x00C00000  # WS_CAPTION
         owned = user32.GetWindow(hwnd, 4) == top  # GW_OWNER
         if kind == "#32768":
-            if _menu_belongs(int(hwnd), root, in_front):
+            if _menu_belongs(int(hwnd), top, in_front):
                 found.append(int(hwnd))
         elif owned and not caption and kind != "tooltips_class32":
             found.append(int(hwnd))
@@ -1296,7 +1352,7 @@ def window_action(
     # moving or minimizing a window behind the person's waits for nobody; the rest gives way, and
     # before the person is asked to allow the program: a dialog is not put before someone who is
     # typing (it was until 2026-12-12, for up to 40 s, and only then came owner_active)
-    with presence.acting(f"window {action}", background=quiet_window_action(w, action)):
+    with presence.acting(f"window {action}", background=quiet_window_action(w, action)) as said:
         if action in _WINDOW_ACTIONS:
             require_operable(hwnd, _WINDOW_ACTIONS[action])
             # They may have come back while they were asked, or made this window the one they work
@@ -1304,7 +1360,7 @@ def window_action(
             # them if it no longer is (judged once, before the dialog, until the second review of
             # 2026-12-12: the window they had switched to meanwhile was minimized under them).
             presence.again(f"window {action}", background=quiet_window_action(w, action))
-        return _window_act(w, hwnd, action, left, top, width, height)
+        return {**_window_act(w, hwnd, action, left, top, width, height), **said}
 
 
 def _window_act(w: dict, hwnd, action: str, left, top, width, height) -> dict:
@@ -2217,39 +2273,83 @@ def in_window(window, x: float, y: float) -> tuple[int, int]:
     return round(w["left"] + x / scale), round(w["top"] + y / scale)
 
 
-def _check_target(
+def _aims(
     action: str,
     point: tuple[int, int] | None,
     end: tuple[int, int] | None,
     keys: str | None = None,
     text: str | None = None,
-) -> None:
-    """Refuse input to a window that may not be operated (require_operable): the one under the
-    pointer for mouse buttons and wheels, the foreground one for keys, the shell for Windows-key
-    combinations."""
+) -> list[tuple]:
+    """Where an input action goes, each with the words that name it to the person: ("at", x, y,
+    words) the window under that point for mouse buttons and wheels, ("foreground", words) the one
+    in front for keys, ("shell", words) the shell for Windows-key combinations."""
     typed = f"输入文字（{len(text or '')} 个字）"
     if action == "type" and point is not None:  # type clicks there first: the text goes to that window
-        check_window_at(*point, f"点击 {point} 后{typed}")
-        return
+        return [("at", *point, f"点击 {point} 后{typed}")]
+    aims: list[tuple] = []
     if action == "keys" and keys and _uses_windows_key(keys):
-        check_shell(f"按键 {keys}")
+        aims.append(("shell", f"按键 {keys}"))
     if action in ("type", "keys"):  # keys go to the foreground window, wherever x, y point
-        check_foreground(f"按键 {keys}" if action == "keys" else typed)
-        return
+        return [*aims, ("foreground", f"按键 {keys}" if action == "keys" else typed)]
     if action == "hold_key":
-        check_foreground(f"按住 {keys}")
-        return
+        return [("foreground", f"按住 {keys}")]
     if action not in _MOUSE_WORDS:
-        return
+        return []
     if point is None:
         here = wintypes.POINT()
         if not user32.GetCursorPos(ctypes.byref(here)):
             raise DesktopError("cannot tell where the mouse pointer is; nothing was sent (give x and y)")
         point = (here.x, here.y)
     word = _MOUSE_WORDS[action]
-    check_window_at(*point, f"{word} {point}")
+    aims.append(("at", *point, f"{word} {point}"))
     if end is not None:
-        check_window_at(*end, f"{word}到 {end}")
+        aims.append(("at", *end, f"{word}到 {end}"))
+    return aims
+
+
+def _check_target(
+    action: str,
+    point: tuple[int, int] | None,
+    end: tuple[int, int] | None,
+    keys: str | None = None,
+    text: str | None = None,
+) -> list[int]:
+    """Refuse input to a window that may not be operated (require_operable), asking the person
+    where they have not allowed its program yet: the one under the pointer for mouse buttons and
+    wheels, the foreground one for keys, the shell for Windows-key combinations. Returns the windows
+    it looked at: the caller compares them with the ones the input would go to when it is sent
+    (_receivers)."""
+    checked = []
+    for kind, *where, what in _aims(action, point, end, keys, text):
+        if kind == "at":
+            checked.append(check_window_at(*where, what))
+        elif kind == "shell":
+            checked.append(check_shell(what))
+        else:
+            checked.append(check_foreground(what))
+    return checked
+
+
+def _receivers(action, point, end, keys=None, text=None) -> list[int]:
+    """The windows the input would go to right now, in the order of _check_target, nobody asked."""
+    found = []
+    for kind, *where, _ in _aims(action, point, end, keys, text):
+        if kind == "at":
+            found.append(window_at(*where))
+        elif kind == "shell":
+            found.append(_taskbar())
+        else:
+            found.append(window_in_front())
+    return found
+
+
+def _of_window(hwnd: int, top: int) -> bool:
+    """Whether top-level window hwnd is `top`, a window it owns (its dialog, also a dialog of that
+    one), or one of its menus and popups (menus_of): where input named for `top` may land."""
+    return bool(hwnd) and (hwnd == top or _owns(top, hwnd) or hwnd in menus_of(top))
+
+
+LAST_LOOKS = 3  # times an input action looks at where it goes before it gives up
 
 
 _INPUT_ACTIONS = (
@@ -2353,17 +2453,43 @@ def input_action(
                 # keeps another one in front; keys and text need it in front
                 if not focused and (point is None or root_window_at(*point) != target["hwnd"]):
                     raise DesktopError("Windows refused to bring the window forward; nothing was sent")
-        _check_target(action, point, drag_end, keys, text)
-        # The approvals above can take as long as the person takes to answer (40 s), bringing the
-        # window forward half a second: the stop keys and the person are looked at once more, and
-        # what lies at the point, right before the input goes out (until the second review of
-        # 2026-12-12 the stop keys pressed while they were asked did not hold it back, and the point
-        # was only looked at by the caller, before the wait at the top of this).
-        presence.again(f"input {action}", so_far=so_far)
-        if expect is not None and point is not None and not belongs_at(*point, expect):
+        # Asking the person to allow the program can take as long as they take to answer (40 s),
+        # waiting for them to leave the keyboard the rest of the action's 2 s: neither may be the
+        # last thing before the input goes out. So after both, where the input goes is looked at
+        # once more, without waiting, and when that is another window by now it starts over. (Until
+        # the second review of 2026-12-12 the stop keys pressed while they were asked did not hold
+        # the input back; until the third, the wait for them came after the windows were checked,
+        # and keys went to whatever window came to the front during it.)
+        for _ in range(LAST_LOOKS):
+            checked = _check_target(action, point, drag_end, keys, text)
+            presence.again(f"input {action}", so_far=so_far)
+            if _receivers(action, point, drag_end, keys, text) == checked:
+                break
+        else:
             raise DesktopError(
-                f"another window is at ({point[0]}, {point[1]}) now, where the input was to go; "
-                f"{so_far}. Take a new look (screenshot, ui inspect), then try again"
+                f"the window the input would go to changed {LAST_LOOKS} times while it was checked; "
+                f"{so_far}. Take a new look (screenshot, window list), then try again"
+            )
+        if point is not None and action not in ("move", "mouse_up"):
+            # the window the caller found the point in: a control of it, text read in it (expect),
+            # or the one it gave the pixels of (window=; any window there went until the third
+            # review). Not for letting a button go: one that is down comes up wherever a drag ends
+            if expect is not None:
+                mine = belongs_at(*point, expect)
+            else:
+                mine = target is None or _of_window(root_window_at(*point), target["hwnd"])
+            if not mine:
+                raise DesktopError(
+                    f"another window is at ({point[0]}, {point[1]}) now, where the input was to go; "
+                    f"{so_far}. Take a new look (screenshot, ui inspect), then try again; if the "
+                    "window there is the one you mean, name that one or give screen coordinates"
+                )
+        elif target is not None and action in ("keys", "hold_key", "type") and not in_front(target["hwnd"]):
+            # window= names where the keys are meant to go: in front when it was brought there, and
+            # another one may have come forward since (unchecked until the third review)
+            raise DesktopError(
+                "another window came to the front before the keys went out, and they go to the "
+                f"window in front; {so_far}. Take a new look (screenshot, window list), then try again"
             )
         done.update(said)
         if held:

@@ -236,11 +236,7 @@ def resume() -> None:
 # ------------------------------------------------------------------ before an action
 
 
-def before(what: str, wait: bool = True, budget_s: float = WAIT_S, so_far: str = "nothing was done") -> dict:
-    """Wait for the owner to leave the mouse and keyboard (not for a background action: wait=False),
-    at most budget_s, or refuse when they stopped the AI. so_far says what the action did before
-    this, when that is not nothing. Returns what the caller should mention (empty when nothing
-    happened)."""
+def _refuse_stopped(what: str, so_far: str) -> None:
     from . import desktop
 
     left = stopped_left()
@@ -249,39 +245,70 @@ def before(what: str, wait: bool = True, budget_s: float = WAIT_S, so_far: str =
             f"the person at this computer pressed {STOP_KEYS} to stop desktop actions; {so_far} "
             f"({what}). Ask them before going on (refused for {left:.0f} s more)"
         )
+
+
+def _wait_for_owner(what: str, wait: bool, budget_s: float, so_far: str) -> float:
+    """before(), answering with the seconds it waited (0.0: it did not have to). Never past
+    budget_s: the last sleep is cut to what is left of it (each was a whole POLL_S until the third
+    review of 2026-12-12, so 2 s could become 2.25). The stop keys are looked at after every sleep,
+    also the one the person went idle in (only while they were busy, until then)."""
+    from . import desktop
+
+    _refuse_stopped(what, so_far)
     conf = settings()
     if not wait or not conf["yield"]:
-        return {}
+        return 0.0
     began = time.monotonic()
+    slept = False
     while (ago := owner_input_ago(conf["idle_s"])) is not None:
-        if stopped_left():
-            return before(what, wait, budget_s, so_far)
-        if time.monotonic() - began >= budget_s:
+        left = budget_s - (time.monotonic() - began)
+        if left <= 0:
             raise desktop.OwnerBusy(
                 f"owner_active: the person at this computer is using the mouse or keyboard (last {ago:.0f} s "
                 f"ago); {so_far} ({what}). Do what needs no foreground meanwhile, wait for them with "
                 "window(action='wait', state='owner_idle'), or ask them to leave it to you; do not just retry"
             )
-        time.sleep(POLL_S)
-    waited = time.monotonic() - began
-    return {"waited_for_owner_s": round(waited, 1)} if waited >= POLL_S else {}
+        time.sleep(min(POLL_S, left))
+        slept = True
+        _refuse_stopped(what, so_far)
+    return max(time.monotonic() - began, 0.001) if slept else 0.0
+
+
+def _said(waited: float) -> dict:
+    return {"waited_for_owner_s": max(0.1, round(waited, 1))} if waited else {}
+
+
+def before(what: str, wait: bool = True, budget_s: float = WAIT_S, so_far: str = "nothing was done") -> dict:
+    """Wait for the owner to leave the mouse and keyboard (not for a background action: wait=False),
+    at most budget_s (0: only look, wait for nothing), or refuse when they stopped the AI. so_far
+    says what the action did before this, when that is not nothing. Returns what the caller should
+    mention (empty when nothing happened)."""
+    return _said(_wait_for_owner(what, wait, budget_s, so_far))
 
 
 def _give_way(what: str, wait: bool, so_far: str = "nothing was done", shared: bool = True) -> None:
     """before(), out of the one share of waiting an action has (WAIT_S for all of its steps: each
     check waited that long by itself until the second review of 2026-12-12, so an action with four
     checks could hold a call for 8 s), and what was waited is added to what the action says.
-    shared=False outside an action (a direct call): nothing to share, nothing kept."""
+    Counted as it was waited, also when it ends in a refusal (the rounded figure that is shown was
+    taken off, and nothing for a refusal, until the third review). shared=False outside an action
+    (a direct call): nothing to share, nothing kept."""
     if not shared:
-        before(what, wait, WAIT_S, so_far)
+        _wait_for_owner(what, wait, WAIT_S, so_far)
         return
     left = getattr(_local, "left", WAIT_S)
-    waited = before(what, wait, left, so_far).get("waited_for_owner_s")
-    if waited:
-        _local.left = max(0.0, left - waited)
+    began = time.monotonic()
+    waited = None
+    try:
+        waited = _wait_for_owner(what, wait, left, so_far)
+    finally:
+        spent = time.monotonic() - began if waited is None else waited
+        if spent:
+            _local.left = max(0.0, left - spent)
         said = getattr(_local, "said", None)
-        if said is not None:
-            said["waited_for_owner_s"] = round(said.get("waited_for_owner_s", 0) + waited, 1)
+        if waited and said is not None:
+            _local.sum = getattr(_local, "sum", 0.0) + waited
+            said.update(_said(_local.sum))
 
 
 def again(what: str, background: bool | None = None, so_far: str = "nothing was done") -> None:
@@ -298,7 +325,29 @@ def again(what: str, background: bool | None = None, so_far: str = "nothing was 
         waited = True
         if inside:  # acting puts it back when the action ends
             _local.waited = True
-    _give_way(what, waited, so_far, shared=inside)
+    _give_way(what, waited, so_far, shared=inside or getattr(_local, "call", False))
+
+
+def waits() -> bool:
+    """Whether the action this thread is in waits for the person (acting without background, or
+    made to by again): what a last look on another thread has to know."""
+    return bool(getattr(_local, "waited", False))
+
+
+@contextlib.contextmanager
+def one_call() -> Iterator[None]:
+    """Around the actions done for one tool call (ui steps): they share one WAIT_S of waiting for
+    the person, as the checks inside one action do. Each step still looks at the stop keys and at
+    the person when it begins. (Every step had a WAIT_S of its own until the third review of
+    2026-12-12: twenty steps could hold a call for 40 s.)"""
+    if getattr(_local, "call", False) or getattr(_local, "depth", 0):
+        yield  # inside another: that one counts
+        return
+    _local.call, _local.left = True, WAIT_S
+    try:
+        yield
+    finally:
+        _local.call, _local.left = False, WAIT_S
 
 
 def wait_idle(timeout_s: float = IDLE_WAIT_S) -> dict:
@@ -340,28 +389,37 @@ def acting(what: str, background: bool = False) -> Iterator[dict]:
     global _active, _quiet_since
     depth = getattr(_local, "depth", 0)
     waited = getattr(_local, "waited", False) if depth else False
+    call = getattr(_local, "call", False)  # one_call: its share of waiting goes on from action to action
+
+    def ended() -> None:
+        _local.said, _local.sum = None, 0.0
+        if not call:
+            _local.left = WAIT_S
+
     if depth == 0:
-        _local.left, _local.said = WAIT_S, {}
+        _local.said, _local.sum = {}, 0.0
+        if not call:
+            _local.left = WAIT_S
     said = _local.said
     try:
         if depth == 0 or not background:
             _give_way(what, wait=not background)
     except BaseException:
         if depth == 0:
-            _local.left, _local.said = WAIT_S, None
+            ended()
         raise
     _local.waited = waited or not background
     _local.depth = depth + 1
     with _lock:
         _active += 1
-    if depth == 0:
-        _show_border()
     try:
+        if depth == 0:
+            _show_border()
         yield said
     finally:
         _local.depth, _local.waited = depth, waited
         if depth == 0:
-            _local.left, _local.said = WAIT_S, None
+            ended()
         with _lock:
             _active -= 1
             _quiet_since = time.monotonic()

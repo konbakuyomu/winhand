@@ -48,7 +48,7 @@ async def test_one_call_waits_past_the_old_limit_and_beats_meanwhile(monkeypatch
 
     res = proc.run(
         sys.executable,
-        ["-c", "import time; time.sleep(2.5); print('done')"],
+        ["-c", "import time; time.sleep(3.5); print('done')"],
         timeout_s=30,
         reply_within_s=0.2,
     )
@@ -56,7 +56,10 @@ async def test_one_call_waits_past_the_old_limit_and_beats_meanwhile(monkeypatch
         began = time.monotonic()
         out = (await client.call_tool("job_status", {"id": res["id"], "wait_s": 20})).structured_content
     assert out["state"] == "finished" and "done" in out["output"]
-    assert 2.0 < time.monotonic() - began < 15  # past the 1 s short limit, ended with the job
+    # Past the 1 s short limit, ended with the job. The job has run for a while when the call
+    # begins (the server is built in between: on the Windows runner of CI run 48909479778 a job of
+    # 2.5 s had 1.84 s left by then, and "2.0 <" failed), so only the limit itself is compared.
+    assert 1.0 < time.monotonic() - began < 15
     assert beats and beats[0] == 0.0 and len(beats) >= 4  # one at once, then every beat
 
 
