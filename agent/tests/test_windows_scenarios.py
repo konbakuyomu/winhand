@@ -920,8 +920,10 @@ def test_a_classic_menu_needs_its_window_in_front_and_the_rest_sends_no_input(tm
     beside it. Its list, text box and button are worked in the background: the system sees no
     input at all and Notepad stays in front. Its menu is refused, nothing sent, with what to do; once
     the window is brought forward the menu opens, and Windows' input for it is not "the person"."""
+    import warnings
+
     from winhand import desktop, presence
-    from winhand.tools_desktop import _ui_act
+    from winhand.tools_desktop import _inspect_controls, _ui_act
 
     script = tmp_path / "classic-behind.ps1"
     form = _CLASSIC_FORM.replace("winhand-classic-test", "winhand-classic-behind")
@@ -957,6 +959,16 @@ def test_a_classic_menu_needs_its_window_in_front_and_the_rest_sends_no_input(tm
             result = _ui_act(window, action, **arguments)
             assert result["done"] == done and result.get("verified") is not False, result  # read back
             untouched(f"{action} in the background")
+        # "invoked" is what winhand says; that the button was pressed is what its timer shows 3 s later
+        names: list[str] = []
+        for _ in range(30):
+            names = [e.get("name") or "" for e in _inspect_controls(hwnd)["elements"]]
+            if any("Status: Done" in name for name in names):
+                break
+            time.sleep(0.5)
+        else:
+            pytest.fail(f"the button pressed in the background did not start its timer: {names}")
+        untouched("reading the button's effect")
         with pytest.raises(
             desktop.BackgroundUnavailable, match="^BACKGROUND_UNAVAILABLE: the menu item refused expand"
         ):
@@ -965,10 +977,18 @@ def test_a_classic_menu_needs_its_window_in_front_and_the_rest_sends_no_input(tm
         assert not desktop.menus_of(hwnd)
 
         desktop.window_action(hwnd, "focus")
+        began = presence.mark()
         with presence.acting("ui expand"):
             opened = _ui_act(window, "expand", name="文件(F)", control_type="MenuItem")
         assert opened["verified"] is True and desktop.menus_of(hwnd), opened
         assert presence.owner_input_ago() is None  # whatever Windows sent for it was winhand's own
+        # measured, for presence.OWN_INPUT_MS: when the input Windows sent for the menu arrived
+        arrived = presence._diff(presence._last_input_tick(), began)
+        took = presence._diff(presence.mark(), began)
+        warnings.warn(
+            f"classic menu: input {arrived} ms after the step began, step and read-back {took} ms",
+            stacklevel=1,
+        )
         with presence.acting("ui collapse"):  # a process killed with its menu open upset the next test
             assert _ui_act(window, "collapse", name="文件(F)", control_type="MenuItem")["verified"] is True
     finally:

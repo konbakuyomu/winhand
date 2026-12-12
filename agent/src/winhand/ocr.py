@@ -340,29 +340,34 @@ def act(
     target = desktop.find_window(window) if window is not None else None
     if target is not None and target.get("admin"):
         raise desktop.admin_error(target)
-    found = find(text, target["hwnd"] if target else None, monitor, region, language)
-    if not found["matches"]:
-        return {**found, "error": f"{text!r} is not on the screen there; nothing was clicked"}
-    matches = found["matches"]
-    if index is None:
-        index = _only(matches, text)
+    # Gives way before anything else: before the person is asked (no dialog put before someone who
+    # is typing), and before the text is looked for, which shows a minimized window for a moment
+    # (desktop.peek; until the second review of 2026-12-12 it was shown first, for a click that was
+    # then refused).
+    with presence.acting(f"ocr {action}"):
+        found = find(text, target["hwnd"] if target else None, monitor, region, language)
+        if not found["matches"]:
+            return {**found, "error": f"{text!r} is not on the screen there; nothing was clicked"}
+        matches = found["matches"]
         if index is None:
-            return {
-                **found,
-                "matches": [{"index": i, **m} for i, m in enumerate(matches[:20])],
-                "error": f"{text!r} is on the screen {len(matches)} times; nothing was clicked. "
-                "Pass index (the place in this list, from 0), or a window or region that shows it once",
-            }
-    if index >= len(matches):
-        raise OcrError(f"only {len(matches)} matches; index {index} is out of range")
-    x, y = matches[index]["center"]
-    if target is not None:
-        if action != "move":  # clicking operates the program: its approval first, then to the front
-            # gives way before the person is asked: no dialog put before someone who is typing
-            with presence.acting(f"ocr {action}"):
-                desktop.require_operable(target["hwnd"], f"按文字点击「{text}」")
+            index = _only(matches, text)
+            if index is None:
+                return {
+                    **found,
+                    "matches": [{"index": i, **m} for i, m in enumerate(matches[:20])],
+                    "error": f"{text!r} is on the screen {len(matches)} times; nothing was clicked. "
+                    "Pass index (the place in this list, from 0), or a window or region that shows it once",
+                }
+        if index >= len(matches):
+            raise OcrError(f"only {len(matches)} matches; index {index} is out of range")
+        x, y = matches[index]["center"]
+        expect = None
+        if target is not None:
+            expect = target["hwnd"]
+            if action != "move":  # clicking operates the program: its approval first, then to the front
+                desktop.require_operable(expect, f"按文字点击「{text}」")
                 try:
-                    desktop.window_action(target["hwnd"], "focus")
+                    desktop.window_action(expect, "focus")
                 except (
                     desktop.DesktopUnavailable,
                     desktop.OwnerBusy,
@@ -372,12 +377,13 @@ def act(
                     raise  # the person is using the machine, stopped the AI or refused: no click either
                 except desktop.DesktopError:
                     pass  # it may be in front anyway; checked below
-        if desktop.root_window_at(x, y) != target["hwnd"]:
-            raise OcrError(
-                "another window covers that spot of the window; bring it to the front (window action=focus) "
-                "or close what covers it, then try again"
-            )
-    done = desktop.input_action(_MOUSE[action], x, y, coordinates="screen")
+            if desktop.root_window_at(x, y) != expect:
+                raise OcrError(
+                    "another window covers that spot of the window; bring it to the front (window "
+                    "action=focus) or close what covers it, then try again"
+                )
+        # expect: what lies at the spot is looked at once more inside, right before the click goes out
+        done = desktop.input_action(_MOUSE[action], x, y, coordinates="screen", expect=expect)
     out = {**found, "done": f"{action} at ({x}, {y})", "foreground": done.get("foreground")}
     if len(matches) > 1:
         out["index"] = index

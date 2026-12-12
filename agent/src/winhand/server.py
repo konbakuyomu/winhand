@@ -197,9 +197,11 @@ Quick rules
   completely covered, which would come to the front by itself; prefer such a program's own command
   line. Real input (input, ui click and focus, keys and text, ocr clicks) and window
   focus/restore/maximize/close give way: while the person uses the mouse or keyboard they wait at
-  most 2 s for them, then answer owner_active and do nothing; they are looked at again right before
-  the window comes forward or the input goes out (the first use of a program asks the person in
-  between, which can take 40 s). Then do what needs no foreground, or wait with
+  most 2 s for them (all the checks of one call together), then answer owner_active and do nothing;
+  they are looked at again right before the window comes forward or the input goes out (the first
+  use of a program asks the person in between, which can take 40 s). A background action is judged
+  again then too: it gives way when its window has become the one they work in meanwhile. Then do
+  what needs no foreground, or wait with
   window(action='wait', state='owner_idle'), or ask them; do not retry in a loop. After they press
   Ctrl+Alt+Shift+Backspace desktop actions are refused for a minute: ask them before going on. A
   thin frame lines the screen while you operate it (not in screenshots).

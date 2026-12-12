@@ -104,6 +104,19 @@ if IS_WINDOWS:
             ("rcNormalPosition", RECT),
         ]
 
+    class GUITHREADINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("flags", wintypes.DWORD),
+            ("hwndActive", wintypes.HWND),
+            ("hwndFocus", wintypes.HWND),
+            ("hwndCapture", wintypes.HWND),
+            ("hwndMenuOwner", wintypes.HWND),
+            ("hwndMoveSize", wintypes.HWND),
+            ("hwndCaret", wintypes.HWND),
+            ("rcCaret", RECT),
+        ]
+
     class MONITORINFOEXW(ctypes.Structure):
         _fields_ = [
             ("cbSize", wintypes.DWORD),
@@ -685,6 +698,7 @@ class _Held:
 # while another thread is about to use it is the race this is here to end, and it is a few numbers.
 _held: dict[int, _Held] = {}
 _held_lock = threading.Lock()
+GUARD_WAIT_S = 5.0  # a guard waits this long for another one's changes to the same window
 
 
 class BackgroundGuard:
@@ -709,19 +723,46 @@ class BackgroundGuard:
         self.host = host_kind(_class(self.top))
         key = int(getattr(self.top, "value", self.top) or 0)
         with _held_lock:
-            held = self.held = _held.setdefault(key, _Held())
-        with held.lock:
-            held.count += 1
-            if held.count > 1:
-                return  # another action's guard is on the window: it stays as that one made it
-            held.added, held.disabled = False, None
-            if _on_current_desktop(self.top):
-                style = user32.GetWindowLongPtrW(self.top, GWL_EXSTYLE)
-                if not style & WS_EX_NOACTIVATE:
-                    user32.SetWindowLongPtrW(self.top, GWL_EXSTYLE, style | WS_EX_NOACTIVATE)
-                    held.added = bool(user32.GetWindowLongPtrW(self.top, GWL_EXSTYLE) & WS_EX_NOACTIVATE)
-            if self.host in ("xaml", "chromium"):
-                held.disabled = bool(user32.EnableWindow(self.top, False))
+            held = _held.setdefault(key, _Held())
+        # the changes are sent to the window: one that hangs holds the first guard here, and the
+        # next one is told so instead of waiting behind it without end
+        if not held.lock.acquire(timeout=GUARD_WAIT_S):
+            raise DesktopError(
+                "the window does not answer: another action on it is still waiting for it; nothing was done"
+            )
+        try:
+            if held.count:
+                held.count += 1  # another action's guard is on the window: it stays as that one made it
+            else:
+                held.added, held.disabled = False, None
+                try:
+                    if _on_current_desktop(self.top):
+                        style = user32.GetWindowLongPtrW(self.top, GWL_EXSTYLE)
+                        if not style & WS_EX_NOACTIVATE:
+                            user32.SetWindowLongPtrW(self.top, GWL_EXSTYLE, style | WS_EX_NOACTIVATE)
+                            held.added = bool(
+                                user32.GetWindowLongPtrW(self.top, GWL_EXSTYLE) & WS_EX_NOACTIVATE
+                            )
+                    if self.host in ("xaml", "chromium"):
+                        held.disabled = bool(user32.EnableWindow(self.top, False))
+                except BaseException:
+                    # Counted before the changes until the second review of 2026-12-12: a guard that
+                    # failed here was never released, and every later one on the window took the
+                    # count it left for a guard still on and did nothing.
+                    self._undo(held)
+                    raise
+                held.count = 1
+            self.held = held
+        finally:
+            held.lock.release()
+
+    def _undo(self, held: _Held) -> None:
+        if held.added:
+            style = user32.GetWindowLongPtrW(self.top, GWL_EXSTYLE)
+            user32.SetWindowLongPtrW(self.top, GWL_EXSTYLE, style & ~WS_EX_NOACTIVATE)
+        if held.disabled is not None:
+            user32.EnableWindow(self.top, not held.disabled)
+        held.added, held.disabled = False, None
 
     def release(self):
         if not IS_WINDOWS:
@@ -733,13 +774,8 @@ class BackgroundGuard:
         held = self.held
         with held.lock:
             held.count -= 1
-            if held.count:
-                return  # the last guard on the window puts it back
-            if held.added:
-                style = user32.GetWindowLongPtrW(self.top, GWL_EXSTYLE)
-                user32.SetWindowLongPtrW(self.top, GWL_EXSTYLE, style & ~WS_EX_NOACTIVATE)
-            if held.disabled is not None:
-                user32.EnableWindow(self.top, not held.disabled)
+            if not held.count:  # the last guard on the window puts it back
+                self._undo(held)
 
 
 def background_ok(w: dict) -> bool:
@@ -784,18 +820,18 @@ def quiet_window_action(w: dict, action: str) -> bool:
 
 
 def _below(hwnd: int, other: int) -> bool:
-    """Whether top-level window hwnd lies below `other` in z-order. False when neither is found
-    among the top-level windows: unknown is not below."""
-    first: list[int] = []
+    """Whether top-level window hwnd lies below `other` in z-order. Only when both are found among
+    the top-level windows, `other` first: unknown is not below (a window that was not found at all
+    passed for below until the second review of 2026-12-12, once the other one had been seen)."""
+    seen: list[int] = []
 
     def each(found, _):
         if int(found or 0) in (hwnd, other):
-            first.append(int(found))
-            return False
-        return True
+            seen.append(int(found))
+        return len(seen) < 2
 
     user32.EnumWindows(WNDENUMPROC(each), 0)  # front to back
-    return bool(first) and first[0] == other
+    return seen == [other, hwnd]
 
 
 def root_owner(hwnd: int) -> int:
@@ -1038,14 +1074,42 @@ def _approval_of(hwnd, pid: int, process: str, kind: str) -> str | None:
     return approvals.status(exe, kind in approvals.CONSOLE_CLASSES)
 
 
+def _thread_active(hwnd: int) -> int:
+    """The active window of the thread that window hwnd belongs to (0: none, or it cannot be read)."""
+    thread = user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), None)
+    info = GUITHREADINFO()
+    info.cbSize = ctypes.sizeof(GUITHREADINFO)
+    if not thread or not user32.GetGUIThreadInfo(thread, ctypes.byref(info)):
+        return 0
+    return int(info.hwndActive or 0)
+
+
+def _menu_belongs(menu: int, root: int, in_front: bool) -> bool:
+    """Whether the classic menu in window `menu` (#32768) is open in the window whose owner chain
+    ends at `root`. Its own owner chain says so when it leads there, and says no when it leads to
+    another window that shows: the menu someone has open in a second window of the program. A menu
+    nothing owns, or one opened from a hidden helper window (Delphi), is the menu of the window its
+    thread is active in, and only while that window is the one in front; when that cannot be read,
+    of none (a real click is not sent on a guess)."""
+    owner = root_owner(menu)
+    if owner == root:
+        return True
+    if owner != menu and user32.IsWindowVisible(wintypes.HWND(owner)):
+        return False
+    if not in_front:
+        return False
+    active = _thread_active(menu)
+    return bool(active) and root_owner(active) == root
+
+
 def menus_of(top: int) -> list[int]:
     """Open menus and caption-less popups of a window that live in their own top-level windows:
-    Win32 menus (#32768) of its process, and popups it owns (drop-downs), but no tooltips. A menu
-    counts when its owner chain leads to this window, or while this window (or a dialog of it) is the
-    one in front: programs open menus from hidden helper windows too (Delphi), and a menu is open in
-    the window someone works in. Any menu of the process until 2026-12-12: since a window behind
+    Win32 menus (#32768) of its process that are open in it (_menu_belongs), and popups it owns
+    (drop-downs), but no tooltips. Any menu of the process until 2026-12-12: since a window behind
     another of its own program is worked in the background (background_ok), that handed it the menu
-    the person has open in the other one."""
+    the person has open in the other one. And any menu of the process while the window was in front,
+    until the second review of that day: also one that another window of the program provably
+    owned."""
     if not IS_WINDOWS:
         return []
     owner_pid = wintypes.DWORD()
@@ -1066,7 +1130,7 @@ def menus_of(top: int) -> list[int]:
         caption = user32.GetWindowLongW(hwnd, -16) & 0x00C00000 == 0x00C00000  # WS_CAPTION
         owned = user32.GetWindow(hwnd, 4) == top  # GW_OWNER
         if kind == "#32768":
-            if in_front or root_owner(int(hwnd)) == root:
+            if _menu_belongs(int(hwnd), root, in_front):
                 found.append(int(hwnd))
         elif owned and not caption and kind != "tooltips_class32":
             found.append(int(hwnd))
@@ -1144,6 +1208,8 @@ def _unlock_foreground() -> None:
         event.type = 1
         event.u.ki = KEYBDINPUT(VK_NONAME, 0, flags, 0, presence.TAG)
     sent = user32.SendInput(2, events, ctypes.sizeof(INPUT))
+    if sent == 1:  # down without up: the key is not left held
+        user32.SendInput(1, (INPUT * 1)(events[1]), ctypes.sizeof(INPUT))
     if sent:  # 0: Windows blocked it (an elevated window is in front)
         presence.note_sent()  # only what went out makes the next input seen winhand's own
 
@@ -1233,7 +1299,11 @@ def window_action(
     with presence.acting(f"window {action}", background=quiet_window_action(w, action)):
         if action in _WINDOW_ACTIONS:
             require_operable(hwnd, _WINDOW_ACTIONS[action])
-            presence.again(f"window {action}")  # they may have come back while they were asked
+            # They may have come back while they were asked, or made this window the one they work
+            # in: a move or minimize that was quiet when it began is judged again, and waits for
+            # them if it no longer is (judged once, before the dialog, until the second review of
+            # 2026-12-12: the window they had switched to meanwhile was minimized under them).
+            presence.again(f"window {action}", background=quiet_window_action(w, action))
         return _window_act(w, hwnd, action, left, top, width, height)
 
 
@@ -1467,9 +1537,10 @@ CAPTURE_OCCLUDED = (
 )
 
 
-def require_capture(w: dict) -> None:
+def require_capture(w: dict, what: str = "截图") -> None:
     """A password manager's window is shown to the model (picture or control text) only within the
-    10 minutes the person at the machine allowed; otherwise they are asked first."""
+    10 minutes the person at the machine allowed; otherwise they are asked first. `what` names it in
+    that dialog (a control action asked for "截图" until the second review of 2026-12-12)."""
     from . import approvals
 
     if (w.get("process") or "").lower() not in approvals.PROTECTED_EXES:
@@ -1478,7 +1549,7 @@ def require_capture(w: dict) -> None:
     if approvals.status(app.exe, app.console) == "ask":
         require_desktop()
     try:
-        approvals.check(app, "截图")
+        approvals.check(app, what)
     except approvals.NotOperable as exc:
         raise approvals.NotOperable("这是密码管理器，要用请让电脑前的人放开一次。 " + str(exc)) from exc
 
@@ -2228,10 +2299,13 @@ def input_action(
     duration_s: float = 1.0,
     repeat: int = 1,
     window=None,
+    expect: int | None = None,
 ) -> dict:
     """modifiers are held during a mouse action (ctrl+click, shift+scroll); hold_key holds `keys`
     for duration_s; repeat presses a keys sequence again; window: x/y are pixels of that window
-    (as in a screenshot of it), and it is brought to the front first."""
+    (as in a screenshot of it), and it is brought to the front first; expect: the top-level window
+    the point was found in (a control of it, text read in it): nothing is sent when another window
+    is there by the time the input goes out."""
     _require_windows()
     _dpi_aware()
     if action == "cursor_position":
@@ -2262,11 +2336,14 @@ def input_action(
     from . import presence
 
     with presence.acting(f"input {action}") as said:  # waits while the person uses the machine
-        done.update(said)
+        so_far = "nothing was sent"
         if target is not None and action != "move":
             require_operable(target["hwnd"], f"{_MOUSE_WORDS.get(action, '键盘输入')}（窗口内）")
             if user32.GetForegroundWindow() != target["hwnd"]:
+                presence.again(f"input {action}", so_far=so_far)  # they were asked: a while ago by now
                 focused = _force_foreground(wintypes.HWND(target["hwnd"]))
+                if focused:
+                    so_far = "the window was brought to the front, nothing was sent"
                 if point is not None:  # it moved or was restored on the way to the front
                     point = place(x, y)
                     done["screen"] = list(point)
@@ -2277,6 +2354,18 @@ def input_action(
                 if not focused and (point is None or root_window_at(*point) != target["hwnd"]):
                     raise DesktopError("Windows refused to bring the window forward; nothing was sent")
         _check_target(action, point, drag_end, keys, text)
+        # The approvals above can take as long as the person takes to answer (40 s), bringing the
+        # window forward half a second: the stop keys and the person are looked at once more, and
+        # what lies at the point, right before the input goes out (until the second review of
+        # 2026-12-12 the stop keys pressed while they were asked did not hold it back, and the point
+        # was only looked at by the caller, before the wait at the top of this).
+        presence.again(f"input {action}", so_far=so_far)
+        if expect is not None and point is not None and not belongs_at(*point, expect):
+            raise DesktopError(
+                f"another window is at ({point[0]}, {point[1]}) now, where the input was to go; "
+                f"{so_far}. Take a new look (screenshot, ui inspect), then try again"
+            )
+        done.update(said)
         if held:
             _send(*[_key(c) for c in held])
             done["modifiers"] = "+".join(

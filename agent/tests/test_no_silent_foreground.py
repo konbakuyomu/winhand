@@ -48,6 +48,14 @@ def _typed(monkeypatch, clock, seconds_ago):
     monkeypatch.setattr(presence, "_last_input_tick", lambda: tick)
 
 
+@contextlib.contextmanager
+def _menu_step():
+    """As _ui_act does around a menu control: the step, and once it worked its input claimed."""
+    began = presence.mark()
+    yield
+    presence.own_input(began)
+
+
 # ------------------------------------------------------------------ owner_active, and waiting on request
 
 
@@ -105,7 +113,7 @@ def test_input_windows_sends_for_a_foreground_ui_action_is_not_the_persons(monke
     monkeypatch.setattr(presence, "_show_border", lambda: None)
     _typed(monkeypatch, clock, 30)
     with presence.acting("ui expand"):  # the person was idle: it goes on
-        with presence.own_input():
+        with _menu_step():
             clock[0] += 0.2
             _typed(monkeypatch, clock, 0.1)  # Windows' input for the menu arrives during the step
             clock[0] += 0.1
@@ -121,14 +129,14 @@ def test_input_during_a_background_action_stays_the_persons(monkeypatch, clock):
     monkeypatch.setattr(presence, "_show_border", lambda: None)
     for around in (lambda: presence.acting("ui invoke", background=True), contextlib.nullcontext):
         _typed(monkeypatch, clock, 30)
-        with around(), presence.own_input():
+        with around(), _menu_step():
             clock[0] += 0.2
             _typed(monkeypatch, clock, 0.1)  # the person typed in their own window meanwhile
         assert presence.owner_input_ago() == pytest.approx(0.1), around
         clock[0] += 100
     # a foreground step inside a background action (steps: keys after a background invoke) did wait
     with presence.acting("ui steps", background=True), presence.acting("ui step 2 expand"):
-        with presence.own_input():
+        with _menu_step():
             clock[0] += 0.2
             _typed(monkeypatch, clock, 0.1)
     assert presence.owner_input_ago() is None
@@ -138,12 +146,12 @@ def test_many_steps_do_not_forget_the_input_of_an_earlier_one(monkeypatch, clock
     """Kept by age, not by count: the menu's input is still winhand's after a dozen quiet steps."""
     monkeypatch.setattr(presence, "_show_border", lambda: None)
     _typed(monkeypatch, clock, 30)
-    with presence.acting("ui expand"), presence.own_input():
+    with presence.acting("ui expand"), _menu_step():
         clock[0] += 0.1
         _typed(monkeypatch, clock, 0.05)
     for _ in range(12):
         clock[0] += 0.2
-        with presence.acting("ui set_value"), presence.own_input():
+        with presence.acting("ui set_value"), _menu_step():
             clock[0] += 0.05
     assert presence.owner_input_ago() is None  # 3 s after the menu's input, nothing since
     clock[0] += 200

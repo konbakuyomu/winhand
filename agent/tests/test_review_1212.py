@@ -16,7 +16,7 @@ import types
 import pytest
 from fastmcp.client import Client
 from test_hidden_chromium import _chromium
-from test_no_silent_foreground import _typed, clock  # noqa: F401 - the fixture
+from test_no_silent_foreground import _menu_step, _typed, clock  # noqa: F401 - the fixture
 from test_review_round4 import _control, _fake_window, _snapshot
 
 from winhand import approvals, desktop, ocr, presence, uia
@@ -42,6 +42,7 @@ async def test_only_a_menu_step_takes_input_for_winhands_own(monkeypatch, clock)
     _fake_window(monkeypatch)
     monkeypatch.setattr(presence, "_show_border", lambda: None)
     monkeypatch.setattr(td.desktop, "in_front", lambda hwnd: True)
+    monkeypatch.setattr(td.desktop, "background_ok", lambda w: False)  # the person works in it
     controls = [
         _control("姓名", "Edit", patterns=["Value"]),
         _control("文件(F)", "MenuItem", patterns=["ExpandCollapse"]),
@@ -76,13 +77,13 @@ async def test_only_a_menu_step_takes_input_for_winhands_own(monkeypatch, clock)
 def test_a_long_menu_step_excuses_only_its_first_seconds(monkeypatch, clock):  # noqa: F811
     monkeypatch.setattr(presence, "_show_border", lambda: None)
     _typed(monkeypatch, clock, 30)
-    with presence.acting("ui invoke"), presence.own_input():
+    with presence.acting("ui invoke"), _menu_step():
         clock[0] += 5.0  # the item opened a dialog: Invoke waited 5 s for its handler
         _typed(monkeypatch, clock, 3.5)  # 1.5 s into the step: what Windows sent for the menu
     assert presence.owner_input_ago() is None
     clock[0] += 100
     _typed(monkeypatch, clock, 30)
-    with presence.acting("ui invoke"), presence.own_input():
+    with presence.acting("ui invoke"), _menu_step():
         clock[0] += 5.0
         _typed(monkeypatch, clock, 0.5)  # 4.5 s into it: the person, back at the keyboard
     assert presence.owner_input_ago() == pytest.approx(0.5)
@@ -130,6 +131,9 @@ def test_the_key_that_unlocks_the_foreground_is_winhands_only_when_it_went_out(m
     answer[0] = 0  # Windows blocked it: the input seen next is not winhand's
     desktop._unlock_foreground()
     assert len(sent) == 2 and noted == ["sent"]
+    answer[0] = 1  # only the key down went out: it is not left held
+    desktop._unlock_foreground()
+    assert sent[3] == [(1, 0xFC, 2, presence.TAG)] and len(sent) == 4 and noted == ["sent", "sent"]
 
 
 # ------------------------------------------------------------------ looked at again before it acts
@@ -141,6 +145,7 @@ async def test_the_person_coming_back_while_the_control_is_looked_for_stops_it(m
     _fake_window(monkeypatch)
     monkeypatch.setattr(presence, "_show_border", lambda: None)
     monkeypatch.setattr(td.desktop, "in_front", lambda hwnd: True)
+    monkeypatch.setattr(td.desktop, "background_ok", lambda w: False)  # the person works in it
     read = _snapshot([_control("姓名", "Edit", patterns=["Value"])])
 
     def slow(hwnd, timeout=uia.TIMEOUT_S):
@@ -239,7 +244,7 @@ async def test_a_hidden_window_is_refused_before_its_controls_are_read(monkeypat
     program: for a password manager that is its text, unasked."""
     _chromium(monkeypatch, "covered")
     monkeypatch.setattr(uia, "snapshot", lambda *a, **k: pytest.fail("read the controls"))
-    monkeypatch.setattr(td.desktop, "require_capture", lambda w: pytest.fail("asked to show it"))
+    monkeypatch.setattr(td.desktop, "require_capture", lambda *a: pytest.fail("asked to show it"))
     async with Client(build_server(Config())) as client:
         refused = await _ui(client, action="invoke", name="切换视图")
     assert refused["error"].startswith("BACKGROUND_UNAVAILABLE: this window is completely covered")
@@ -250,7 +255,8 @@ async def test_a_password_managers_controls_answer_only_once_the_person_allowed(
     """ui inspect asked first; an action answered with the matches or a disabled control unasked."""
     _fake_window(monkeypatch)
 
-    def capture(w):
+    def capture(w, what):
+        assert what == "读取控件（为了 invoke）"  # not "截图", as it asked until the second review
         raise approvals.NotOperable("这是密码管理器，要用请让电脑前的人放开一次。")
 
     monkeypatch.setattr(td.desktop, "require_capture", capture)
@@ -279,11 +285,12 @@ async def test_a_refused_step_on_a_minimized_window_shows_nothing_for_a_picture(
 
 class _Menus:
     """Windows 5 and 6 are two windows of one program; 40 is a classic menu open in 5, 41 one the
-    program opened from its hidden helper window 20, 50 a drop-down 6 owns, 60 another program's."""
+    program opened from its hidden helper window 20, 42 one nothing owns, 50 a drop-down 6 owns,
+    60 another program's."""
 
-    pids = {5: 1, 6: 1, 20: 1, 40: 1, 41: 1, 50: 1, 60: 2}
+    pids = {5: 1, 6: 1, 20: 1, 40: 1, 41: 1, 42: 1, 50: 1, 60: 2}
     owners = {40: 5, 41: 20, 50: 6}
-    classes = {40: "#32768", 41: "#32768", 60: "#32768", 50: "ComboLBox"}
+    classes = {40: "#32768", 41: "#32768", 42: "#32768", 60: "#32768", 50: "ComboLBox"}
 
     def __init__(self, front):
         self.front = front
@@ -302,7 +309,7 @@ class _Menus:
         return window
 
     def IsWindowVisible(self, hwnd):
-        return True
+        return getattr(hwnd, "value", hwnd) != 20  # the helper window is hidden
 
     def GetWindowLongW(self, hwnd, index):
         return 0  # no caption
@@ -311,22 +318,27 @@ class _Menus:
         return self.owners.get(hwnd)
 
     def EnumWindows(self, each, _):
-        return all(each(hwnd, 0) for hwnd in (40, 41, 50, 60, 5, 6, 20))
+        return all(each(hwnd, 0) for hwnd in (40, 41, 42, 50, 60, 5, 6, 20))
 
 
 @pytest.mark.parametrize(
-    "front,top,expected",
+    "front,top,active,expected",
     [
-        (5, 5, [40, 41]),  # in front: the menus of its program, whatever window opened them
-        (5, 6, [50]),  # behind it: its own drop-down, not the menu the person has open in 5
-        (6, 6, [40, 41, 50]),
-        (6, 5, [40]),  # behind: only the menu that is provably its own
-        (99, 5, [40]),
-        (99, 6, [50]),
-        (None, 6, [50]),
+        # in front: its own menu, and those without a showing owner, whose thread is active in it
+        (5, 5, 5, [40, 41, 42]),
+        (5, 6, 5, [50]),  # behind it: its own drop-down, not the menu the person has open in 5
+        # In front, with a menu another window of the program provably owns (40): not its menu.
+        # It was, while the window was in front, until the second review of 2026-12-12.
+        (6, 6, 6, [41, 42, 50]),
+        (6, 5, 6, [40]),  # behind: only the menu that is provably its own
+        (6, 6, 5, [50]),  # in front, but the menus' thread is active in the other window: theirs
+        (6, 6, 0, [50]),  # the thread cannot be read: nobody's (no click on a guess)
+        (99, 5, 99, [40]),
+        (99, 6, 99, [50]),
+        (None, 6, 0, [50]),
     ],
 )
-def test_a_classic_menu_belongs_to_a_window_not_to_its_program(monkeypatch, front, top, expected):
+def test_a_classic_menu_belongs_to_a_window_not_to_its_program(monkeypatch, front, top, active, expected):
     """Any open menu of the process was listed with a window's controls (until 2026-12-12). Since a
     window behind another of its own program is worked in the background, that handed it the menu
     the person has open in the other one."""
@@ -334,7 +346,29 @@ def test_a_classic_menu_belongs_to_a_window_not_to_its_program(monkeypatch, fron
     monkeypatch.setattr(desktop, "WNDENUMPROC", lambda fn: fn, raising=False)  # defined on Windows only
     monkeypatch.setattr(desktop, "user32", _Menus(front), raising=False)
     monkeypatch.setattr(desktop, "_class", lambda hwnd: _Menus.classes.get(hwnd, "App"))
+    monkeypatch.setattr(desktop, "_thread_active", lambda hwnd: active)
     assert desktop.menus_of(top) == expected
+
+
+def test_the_active_window_of_a_menus_thread_is_read_from_windows(monkeypatch):
+    class Info(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_ulong), ("flags", ctypes.c_ulong), ("hwndActive", ctypes.c_void_p)]
+
+    asked = []
+
+    def info(thread, pointer):
+        asked.append((thread, pointer._obj.cbSize))
+        pointer._obj.hwndActive = 5
+        return thread == 7
+
+    threads = types.SimpleNamespace(
+        GetWindowThreadProcessId=lambda hwnd, pid: {41: 7, 42: 8}.get(hwnd.value, 0), GetGUIThreadInfo=info
+    )
+    monkeypatch.setattr(desktop, "GUITHREADINFO", Info, raising=False)  # defined on Windows only
+    monkeypatch.setattr(desktop, "user32", threads, raising=False)
+    assert desktop._thread_active(41) == 5 and asked == [(7, ctypes.sizeof(Info))]
+    assert desktop._thread_active(42) == 0  # Windows would not say
+    assert desktop._thread_active(43) == 0 and len(asked) == 2  # no thread: not asked
 
 
 def test_a_click_may_land_in_the_window_or_its_menus_not_in_its_program(monkeypatch):

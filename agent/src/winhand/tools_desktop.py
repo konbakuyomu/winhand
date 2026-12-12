@@ -506,6 +506,7 @@ def wait_control(
     element = None
     title = None
     problem = None  # the latest reading error while the window was there
+    allowed: set[int] = set()
     while True:
         unknown = False
         try:
@@ -516,6 +517,11 @@ def wait_control(
         if w is not None:
             if w.get("admin"):
                 raise desktop.admin_error(w)
+            if w["hwnd"] not in allowed:
+                # a password manager's control text is as private as its picture: this answers with
+                # the control it waited for (unasked until the second review of 2026-12-12)
+                desktop.require_capture(w, "读取控件（等待控件状态）")
+                allowed.add(w["hwnd"])
             title = w["title"]
             try:
                 found = match_controls(inspect(w["hwnd"]), name, automation_id, control_type)
@@ -832,7 +838,7 @@ def _ui_act(
     _refuse_hidden(w, action)
     # a password manager's control text is as private as its picture: what follows answers with it
     # (the matches, a disabled control, the control read back), so the person is asked before
-    desktop.require_capture(w)
+    desktop.require_capture(w, f"读取控件（为了 {action}）")
     if ref is not None:
         found = [_by_ref(hwnd, ref)]
         snapshot = {"backend": "native" if found[0].get("_element") is not None else "powershell"}
@@ -866,9 +872,11 @@ def _ui_act(
     # operating the program: the person's approval first (approvals.py), once the control is known
     which = target.get("name") or name or automation_id or control_type or ""
     desktop.require_operable(hwnd, f"控件操作：{action}「{which}」" if which else f"控件操作：{action}")
-    # finding the control and the approval can each take long: the stop keys, the person (in an
-    # action that waited for them) and what shows of the window are looked at again
-    presence.again(f"ui {action}")
+    # Finding the control and the approval can each take long: the stop keys, the person and what
+    # shows of the window are looked at again. So is whether the action may still go on in the
+    # background: the window was behind the person's when it began, and they may work in it by now
+    # (judged once, at the start, until the second review of 2026-12-12).
+    presence.again(f"ui {action}", background=action not in _FOREGROUND_STEPS and desktop.background_ok(w))
     _refuse_hidden(w, action)
     before = _window_handles()
     done = None
@@ -883,24 +891,32 @@ def _ui_act(
                 "forward (the person switched to it?); it was left in front and the control was not "
                 "focused"
             )
+        if brought:  # that took a moment: the stop keys and the person once more before the focus moves
+            presence.again(
+                "ui focus", so_far="the window was brought to the front, the control was not focused"
+            )
+
+        def stays() -> str:  # said as it is when it is said, not as it was when the window came forward
+            return brought + (", and stays there" if brought and desktop.in_front(hwnd) else "")
+
         try:
             done = _act_in_place(hwnd, target, action, value, guarded=False)
         except desktop.DesktopError as exc:
             if not brought:
                 raise
-            raise desktop.DesktopError(f"{exc}{brought}, and stays there") from exc
+            raise desktop.DesktopError(f"{exc}{stays()}") from exc
         if done:
             done += brought
         elif brought:
-            raise desktop.DesktopError(
-                f"the control does not support focus: {_public(target)}{brought}, and stays there"
-            )
+            raise desktop.DesktopError(f"the control does not support focus: {_public(target)}{stays()}")
     elif action != "click":
-        # Windows works a classic menu with real input of its own: winhand's then, not the person's
-        own = presence.own_input() if target.get("type") in _MENU_TYPES else contextlib.nullcontext()
+        began = presence.mark()
         try:
-            with own:
-                done = _act_in_place(hwnd, target, action, value)
+            done = _act_in_place(hwnd, target, action, value)
+            if done and target.get("type") in _MENU_TYPES:
+                # Windows works a classic menu with real input of its own: winhand's then, not the
+                # person's. Only once the menu was worked: a refusal sent nothing
+                presence.own_input(began)
         except uia.Refused as exc:
             if target.get("type") == "MenuItem" and not desktop.in_front(hwnd):
                 # CI run 48840103109: a classic menu of a window behind another is refused like this,
@@ -957,7 +973,8 @@ def _ui_act(
                 f"another window is at ({cx}, {cy}), where the control is{hidden}; nothing was "
                 "clicked. Bring the window to the front or scroll to the control, then try again"
             )
-        desktop.input_action("click", cx, cy, coordinates="screen")
+        # expect: looked at once more inside, right before the click goes out
+        desktop.input_action("click", cx, cy, coordinates="screen", expect=hwnd)
         done = f"clicked at ({cx}, {cy})"
         if behind and desktop.in_front(hwnd):
             done += "; the window was brought to the front for it"
@@ -1069,6 +1086,7 @@ def _ui_steps(w: dict, steps: list[dict], verify_wait_s: float) -> dict:
         raise desktop.DesktopError(f"at most {UI_STEPS_MAX} steps in one call")
     results: list[dict] = []
     stopped = None
+    refused = False
     shot_of = hwnd
     for n, step in enumerate(steps, 1):
         action = (step.get("action") or "").strip()
@@ -1128,6 +1146,7 @@ def _ui_steps(w: dict, steps: list[dict], verify_wait_s: float) -> dict:
                     }
         except (desktop.DesktopError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
             result = {"error": str(exc)}
+            refused = isinstance(exc, (desktop.OwnerBusy, desktop.OwnerStopped, approvals.NotOperable))
         results.append({"step": n, "action": action, **result})
         if result.get("error"):
             stopped = f"step {n} failed; the steps after it were not done"
@@ -1151,7 +1170,7 @@ def _ui_steps(w: dict, steps: list[dict], verify_wait_s: float) -> dict:
     }
     if stopped:
         out["stopped"] = stopped
-    return {"out": out, "shot_of": shot_of}
+    return {"out": out, "shot_of": shot_of, "refused": refused}
 
 
 def register(mcp: FastMCP) -> None:
@@ -1572,6 +1591,16 @@ def register(mcp: FastMCP) -> None:
             if steps:
                 done = _ui_steps(w, [step.model_dump() for step in steps], verify_wait_s)
                 out = done["out"]
+                if done["refused"]:
+                    # The person is at the machine, pressed the stop keys or did not allow the
+                    # program: nothing more is done for a picture either. Taking one can show a
+                    # minimized window and ask them to allow a password manager's (it did, after
+                    # the stop keys, until the second review of 2026-12-12).
+                    out["screenshot"] = (
+                        "no picture: the steps ended because the person is using the computer, stopped "
+                        "the AI or did not allow the program, and nothing more was done for one"
+                    )
+                    return out
                 if out["steps"][-1].get("error") and _minimized(done["shot_of"]):
                     # a picture of a minimized window shows it for a moment (desktop.peek): not after
                     # a step that was refused or failed and says nothing was done
@@ -1587,7 +1616,8 @@ def register(mcp: FastMCP) -> None:
                     return out
                 return media_result({**out, "screenshot": facts}, Image(data=data, format=fmt))
             if action == "inspect":
-                desktop.require_capture(w)  # a password manager's control text is as private as its picture
+                # a password manager's control text is as private as its picture
+                desktop.require_capture(w, "读取控件")
                 return _ui_inspect(w, filter, name, automation_id, control_type)
             # waits while the person uses the machine, unless it can go on in the background
             background = action not in _FOREGROUND_STEPS and desktop.background_ok(w)

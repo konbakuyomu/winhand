@@ -131,15 +131,16 @@ def note_sent() -> None:
 
 
 def _span(opened: int, at_most_ms: int | None = None) -> None:
-    """Input from `opened` until now (or for at_most_ms, when that is shorter) was not the person
-    using the machine. Spans older than the longest idle time (60 s) can no longer explain the
+    """Input from `opened` until OURS_MS after now was not the person using the machine (the tail:
+    what was sent last is seen a little later), and with at_most_ms no later than that long after
+    `opened`, tail included. Spans older than the longest idle time (60 s) can no longer explain the
     latest input and are dropped."""
     now = _tick()
-    closed = now
-    if at_most_ms is not None and _diff(now, opened) > at_most_ms:
-        closed = (opened + at_most_ms) & 0xFFFFFFFF
+    until = (now + OURS_MS) & 0xFFFFFFFF
+    if at_most_ms is not None and _diff(until, opened) > at_most_ms:
+        until = (opened + at_most_ms) & 0xFFFFFFFF
     with _lock:
-        _spans[:] = [s for s in _spans if _diff(now, s[1]) <= 61_000][-63:] + [(opened, closed)]
+        _spans[:] = [s for s in _spans if _diff(now, s[1]) <= 61_000][-63:] + [(opened, until)]
 
 
 @contextlib.contextmanager
@@ -153,25 +154,27 @@ def dialog() -> Iterator[None]:
         _span(opened)
 
 
-@contextlib.contextmanager
-def own_input() -> Iterator[None]:
-    """Around the step of a ui action that works a menu control. Windows sends real input itself
-    for those: it opens, closes and picks the items of a classic Win32 menu that way (CI run
-    48840103109, 2026-12-12: the system's last-input time moved at each of the three, and at no list,
-    tree, text box or button action). That input counted as the person's, so the next action waited
-    for them: 5 s while the wait was 10 s, owner_active since it is 2 s. Input that arrives during
-    the step is winhand's own, as after note_sent, but only inside an action that waited for the
-    person first (acting, not background): a background action sends none, and what arrives during
-    one is theirs. Only for menu controls and for OWN_INPUT_MS from the step's start: around every
-    control action and for as long as it took (a button's handler, 5 s; a slow program, 20 s), a key
-    the person pressed meanwhile was taken for winhand's and the next action went on over them
+def mark() -> int:
+    """The clock now, taken before a step whose input own_input may claim afterwards."""
+    return _tick()
+
+
+def own_input(since: int) -> None:
+    """After the step of a ui action that worked a menu control, begun at `since` (mark()). Windows
+    sends real input itself for those: it opens, closes and picks the items of a classic Win32 menu
+    that way (CI run 48840103109, 2026-12-12: the system's last-input time moved at each of the
+    three, and at no list, tree, text box or button action). That input counted as the person's, so
+    the next action waited for them: 5 s while the wait was 10 s, owner_active since it is 2 s. Input
+    that arrived during the step is winhand's own, as after note_sent, but only inside an action that
+    waited for the person first (acting, not background): a background action sends none, and what
+    arrives during one is theirs. Only for menu controls, only once the menu was worked (a step that
+    was refused or found no way sent nothing: until the second review of 2026-12-12 it was claimed
+    all the same), and for OWN_INPUT_MS from the step's start at most, the tail included: around
+    every control action and for as long as it took (a button's handler, 5 s; a slow program, 20 s),
+    a key the person pressed meanwhile was taken for winhand's and the next action went on over them
     (review of 2026-12-12)."""
-    opened = _tick()
-    try:
-        yield
-    finally:
-        if getattr(_local, "waited", False):
-            _span(opened, OWN_INPUT_MS)
+    if getattr(_local, "waited", False):
+        _span(since, OWN_INPUT_MS)
 
 
 def owner_input_ago(idle_s: float = IDLE_S) -> float | None:
@@ -187,8 +190,8 @@ def owner_input_ago(idle_s: float = IDLE_S) -> float | None:
         ours, spans = _ours, list(_spans)
     if ours is not None and -50 <= _diff(last, ours) <= OURS_MS:
         return None
-    for opened, closed in spans:
-        if _diff(last, opened) >= -50 and _diff(last, closed) <= OURS_MS:
+    for opened, until in spans:
+        if _diff(last, opened) >= -50 and _diff(last, until) <= 0:
             return None
     return ago / 1000
 
@@ -233,16 +236,17 @@ def resume() -> None:
 # ------------------------------------------------------------------ before an action
 
 
-def before(what: str, wait: bool = True) -> dict:
+def before(what: str, wait: bool = True, budget_s: float = WAIT_S, so_far: str = "nothing was done") -> dict:
     """Wait for the owner to leave the mouse and keyboard (not for a background action: wait=False),
-    or refuse when they stopped the AI. Returns what the caller should mention (empty when nothing
+    at most budget_s, or refuse when they stopped the AI. so_far says what the action did before
+    this, when that is not nothing. Returns what the caller should mention (empty when nothing
     happened)."""
     from . import desktop
 
     left = stopped_left()
     if left:
         raise desktop.OwnerStopped(
-            f"the person at this computer pressed {STOP_KEYS} to stop desktop actions; nothing was done "
+            f"the person at this computer pressed {STOP_KEYS} to stop desktop actions; {so_far} "
             f"({what}). Ask them before going on (refused for {left:.0f} s more)"
         )
     conf = settings()
@@ -251,11 +255,11 @@ def before(what: str, wait: bool = True) -> dict:
     began = time.monotonic()
     while (ago := owner_input_ago(conf["idle_s"])) is not None:
         if stopped_left():
-            return before(what)
-        if time.monotonic() - began >= WAIT_S:
+            return before(what, wait, budget_s, so_far)
+        if time.monotonic() - began >= budget_s:
             raise desktop.OwnerBusy(
                 f"owner_active: the person at this computer is using the mouse or keyboard (last {ago:.0f} s "
-                f"ago); nothing was done ({what}). Do what needs no foreground meanwhile, wait for them with "
+                f"ago); {so_far} ({what}). Do what needs no foreground meanwhile, wait for them with "
                 "window(action='wait', state='owner_idle'), or ask them to leave it to you; do not just retry"
             )
         time.sleep(POLL_S)
@@ -263,11 +267,33 @@ def before(what: str, wait: bool = True) -> dict:
     return {"waited_for_owner_s": round(waited, 1)} if waited >= POLL_S else {}
 
 
-def again(what: str) -> None:
+def _give_way(what: str, wait: bool, so_far: str = "nothing was done") -> None:
+    """before(), out of the one share of waiting an action has (WAIT_S for all of its steps: each
+    check waited that long by itself until the second review of 2026-12-12, so an action with four
+    checks could hold a call for 8 s), and what was waited is added to what the action says."""
+    left = getattr(_local, "left", WAIT_S)
+    waited = before(what, wait, left, so_far).get("waited_for_owner_s")
+    if waited:
+        _local.left = max(0.0, left - waited)
+        said = getattr(_local, "said", None)
+        if said is not None:
+            said["waited_for_owner_s"] = round(said.get("waited_for_owner_s", 0) + waited, 1)
+
+
+def again(what: str, background: bool | None = None, so_far: str = "nothing was done") -> None:
     """Inside an action, right before the part that changes something, when finding the control or
     the person's approval came first: the stop keys once more, and, in an action that waited for the
-    person (acting, not background), that they are still away."""
-    before(what, wait=getattr(_local, "waited", False))
+    person (acting, not background), that they are still away. background: what the caller finds
+    when it judges the action again (desktop.background_ok, quiet_window_action). False makes an
+    action that began in the background wait for the person from here on: the window was behind
+    theirs when it began and is the one they work in now (until the second review of 2026-12-12 it
+    was judged once, at the start)."""
+    waited = getattr(_local, "waited", False)
+    if background is False and not waited:
+        waited = True
+        if getattr(_local, "depth", 0):  # acting puts it back when the action ends
+            _local.waited = True
+    _give_way(what, waited, so_far)
 
 
 def wait_idle(timeout_s: float = IDLE_WAIT_S) -> dict:
@@ -304,14 +330,21 @@ def acting(what: str, background: bool = False) -> Iterator[dict]:
     the last action. A background ui action waits for nobody; every foreground step does, also inside
     an action that waited already (ui click: the window to the front, then the click): finding the
     control or the person's approval in between can take long, and they may have come back or pressed
-    the stop keys meanwhile (until 2026-12-12 a nested step went on unchecked)."""
+    the stop keys meanwhile (until 2026-12-12 a nested step went on unchecked). All the steps of one
+    action share its WAIT_S of waiting and the dict it yields, which says how long that was."""
     global _active, _quiet_since
     depth = getattr(_local, "depth", 0)
     waited = getattr(_local, "waited", False) if depth else False
-    if depth == 0 or not background:
-        said = before(what, wait=not background)
-    else:
-        said = {}
+    if depth == 0:
+        _local.left, _local.said = WAIT_S, {}
+    said = _local.said
+    try:
+        if depth == 0 or not background:
+            _give_way(what, wait=not background)
+    except BaseException:
+        if depth == 0:
+            _local.left, _local.said = WAIT_S, None
+        raise
     _local.waited = waited or not background
     _local.depth = depth + 1
     with _lock:
@@ -322,6 +355,8 @@ def acting(what: str, background: bool = False) -> Iterator[dict]:
         yield said
     finally:
         _local.depth, _local.waited = depth, waited
+        if depth == 0:
+            _local.left, _local.said = WAIT_S, None
         with _lock:
             _active -= 1
             _quiet_since = time.monotonic()
