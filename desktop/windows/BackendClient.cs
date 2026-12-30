@@ -68,7 +68,7 @@ internal sealed class BackendClient : IAsyncDisposable
         _ = ReadAsync(process);
         _ = DrainAsync(process);
 
-        var result = await CallAsync("initialize", new Dictionary<string, object?> { ["protocol_version"] = 1 }, cancellationToken);
+        var result = await CallAsync("initialize", new Dictionary<string, object?> { ["protocol_version"] = 1, ["include_secrets"] = false }, cancellationToken);
         _generation = result.TryGetProperty("generation", out var generation) ? generation.GetString() : null;
         if (string.IsNullOrEmpty(_generation))
             throw new BackendException("protocol", "后端未返回 generation");

@@ -20,7 +20,6 @@ The file tools refuse content that contains it (see `refuse_placeholders`).
 
 from __future__ import annotations
 
-import asyncio
 import glob
 import os
 import re
@@ -44,6 +43,7 @@ _RELOAD_EVERY_S = 30.0
 # Google API keys, GitLab, npm, Hugging Face, private key blocks and JWTs. [redact] known_secrets =
 # false turns this off.
 KNOWN_SECRETS = (
+    r"\bcfut_[A-Za-z0-9_-]{20,}",
     r"\bgh[pousr]_[A-Za-z0-9]{36,}\b",
     r"\bgithub_pat_[A-Za-z0-9_]{50,}\b",
     r"\bsk-(?=[A-Za-z0-9_-]*\d)(?:ant-|proj-|svcacct-)?[A-Za-z0-9_-]{20,}",
@@ -230,12 +230,16 @@ def remember(value: str) -> None:
 
 
 def _config_stamp() -> tuple:
-    from . import config, harmonia
+    from . import config, harmonia, secret_store
 
-    try:
-        return (config.config_path().stat().st_mtime, harmonia.version())
-    except OSError:
-        return (None, harmonia.version())
+    def stamp(path):
+        try:
+            st = path.stat()
+            return st.st_mtime_ns, st.st_size
+        except OSError:
+            return None
+
+    return config.home(), stamp(config.config_path()), stamp(secret_store.store_path()), harmonia.version()
 
 
 def own_secrets(cfg) -> list[str]:
@@ -285,7 +289,7 @@ def build(settings: dict, cfg=None) -> Redactor:
     if harmonia_on(settings):
         from . import harmonia
 
-        values.update(harmonia.masks(min_length))  # keys synced from the owner's phone (harmonia.py)
+        values.update(harmonia.masks(min_length))  # keys entered through secret_prompt
     patterns = settings.get("patterns") or []
     patterns = [patterns] if isinstance(patterns, str) else list(patterns)
     known = KNOWN_SECRETS if settings.get("known_secrets", True) is not False else ()
@@ -315,13 +319,6 @@ def current() -> Redactor:
     return redactor
 
 
-def _refresh_harmonia() -> None:
-    from . import config, harmonia
-
-    if harmonia_on(config.load().redact):
-        harmonia.refresh()
-
-
 def reset() -> None:
     global _cache
     with _lock:
@@ -340,10 +337,6 @@ class RedactOutput(Middleware):
 
     async def on_call_tool(self, context: MiddlewareContext, call_next):
         result = await call_next(context)
-        from . import harmonia
-
-        if harmonia.changed():  # a key added on the phone since: read before this result goes out
-            await asyncio.to_thread(_refresh_harmonia)
         redactor = current()
         if redactor.empty:
             return result

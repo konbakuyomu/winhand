@@ -1,4 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
+import { sessionStorage } from "./owner";
+import { pairingStorage, purgeExpired } from "./pairing";
+import { policyStorage } from "./access";
 import {
   type AgentFrame,
   CHUNK_BYTES,
@@ -10,6 +13,7 @@ import {
 } from "./protocol";
 
 type Pending = {
+  client?:string;
   /** The agent connection the answer comes on; null while it waits for the agent to resume it. */
   socket: WebSocket | null;
   head: (response: Response) => void;
@@ -46,6 +50,13 @@ const LONG_OFFLINE_MS = 120_000;
 // connection costs nothing and survives Durable Object eviction.
 export class Bridge extends DurableObject<Env> {
   private pending = new Map<string, Pending>();
+  private events: Array<{id:string;client:string;phase:"request"|"response"|"failed";at:number}>=[];
+  private record(id:string,phase:"request"|"response"|"failed") {
+    const client=this.pending.get(id)?.client;
+    if (!client) return;
+    this.events.push({id,client,phase,at:Date.now()});
+    if (this.events.length>24) this.events.shift();
+  }
   private waiters: Array<() => void> = [];
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -61,8 +72,22 @@ export class Bridge extends DurableObject<Env> {
     );
   }
 
+  async alarm() {
+    if (await this.ctx.storage.get("owner")) await this.ctx.storage.delete("owner");
+    else await purgeExpired(this.ctx.storage);
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/session") return sessionStorage(request, this.ctx.storage, this.env);
+    if (url.pathname === "/policy") {
+      const input = await request.json<Parameters<typeof policyStorage>[0]>();
+      return this.ctx.blockConcurrencyWhile(() => policyStorage(input,this.ctx.storage));
+    }
+    if (url.pathname === "/pairing") {
+      const input = await request.json<Parameters<typeof pairingStorage>[0]>();
+      return this.ctx.blockConcurrencyWhile(() => pairingStorage(input, this.ctx.storage, this.env));
+    }
     if (url.pathname === "/connect") return this.acceptAgent(request);
     if (url.pathname === "/status") return Response.json(await this.status());
     if (url.pathname === "/disconnect") return this.disconnect();
@@ -74,7 +99,8 @@ export class Bridge extends DurableObject<Env> {
     const socket = this.agent();
     const hello = socket ? (socket.deserializeAttachment() as Record<string, unknown> | null) : null;
     const offlineSince = socket ? null : ((await this.ctx.storage.get<number>("offlineSince")) ?? null);
-    return { online: Boolean(socket), agent: hello, inFlight: this.pending.size, offlineSince };
+    return { online: Boolean(socket), agent: hello, inFlight: this.pending.size, offlineSince,
+      events:socket?this.events.filter(e=>Date.now()-e.at<15000):[] };
   }
 
   private graceMs(): number {
@@ -127,8 +153,7 @@ export class Bridge extends DurableObject<Env> {
       ? `waited ${Math.round(waitedMs / 1000)} s for it to reconnect`
       : "did not wait, it has been away for minutes";
     const watch = base
-      ? ` To learn when it is back without calling tools: ${base}/status.json says "online": true ` +
-        `(a background loop such as: until curl -fsS ${base}/status.json | grep -q '"online":true'; do sleep 60; done).`
+      ? ` Check ${base}/status.json with an authorized connector or owner session; "online": true means it is back. Never paste credentials into chat.`
       : "";
     return (
       `winhand on the PC is offline${when}; ${waited}. ` +
@@ -234,13 +259,19 @@ export class Bridge extends DurableObject<Env> {
     const since = this.agent() ? undefined : await this.ctx.storage.get<number>("offlineSince");
     const longGone = since !== undefined && Date.now() - since > LONG_OFFLINE_MS;
     const limit = hook ? HOOK_GRACE_MS : longGone ? 0 : undefined;
-    const socket = await this.waitForAgent(limit);
+    const socket = path==="/scoped" ? this.agent() : await this.waitForAgent(limit);
+    if (path==="/scoped" && (!socket || (socket.deserializeAttachment() as {scoped?:number}|null)?.scoped!==1))
+      return new Response("目标离线或尚未支持多机授权，请检查目标电脑版本。",{status:503});
     if (!socket) return reply(await this.offlineMessage(limit === 0 ? 0 : Math.min(this.graceMs(), limit ?? Infinity), base), 503);
     const headTimeout = hook ? HOOK_HEAD_TIMEOUT_MS : HEAD_TIMEOUT_MS;
 
     const id = crypto.randomUUID();
     const headers = forwardableRequestHeaders(request.headers);
     headers.push(["x-winhand-user", user]);
+    for (const name of ["x-winhand-grant", "x-winhand-client", "x-winhand-target", "x-winhand-access"]) {
+      const value = request.headers.get(name);
+      if (value) headers.push([name, value]);
+    }
     const response = new Promise<Response>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -253,6 +284,7 @@ export class Bridge extends DurableObject<Env> {
         );
       }, headTimeout);
       this.pending.set(id, {
+        client:request.headers.get("x-winhand-grant")?.slice(-8),
         socket,
         started: false,
         frames: 0,
@@ -289,6 +321,7 @@ export class Bridge extends DurableObject<Env> {
         }
       }
       this.send(socket, { type: "req_end", id });
+      this.record(id,"request");
     } catch (error) {
       this.pending.get(id)?.fail(`could not reach winhand on the PC: ${String(error)}`);
       this.pending.delete(id);
@@ -314,6 +347,11 @@ export class Bridge extends DurableObject<Env> {
     try {
       frame = JSON.parse(message) as AgentFrame;
     } catch {
+      return;
+    }
+    if (frame.type==="control") {
+      if (typeof frame.paused==="boolean")
+        ws.serializeAttachment({...ws.deserializeAttachment() as object,paused:frame.paused});
       return;
     }
     if (frame.type === "hello") {
@@ -343,11 +381,13 @@ export class Bridge extends DurableObject<Env> {
         break;
       }
       case "end":
+        this.record(frame.id,"response");
         await entry.writer?.close().catch(() => {});
         this.pending.delete(frame.id);
         if (this.resumes(ws)) this.send(ws, { type: "ack", id: frame.id });
         break;
       case "error":
+        this.record(frame.id,"failed");
         if (entry.started) endStream(entry, frame.message);
         else entry.fail(frame.message);
         this.pending.delete(frame.id);

@@ -123,7 +123,8 @@ AI 不该守着一个命令一轮轮地问，也不该自己睡一会儿再看�
 
 - 短暂掉线（winhand 重启或升级、网络切换）：中转先等电脑重连，最多 20 秒。
 - 离线超过 2 分钟（睡着了、关机了）：不再等，立刻报错，错误里给出那台电脑的 status.json 地址。
-- 每台电脑的 `/pc/<名称>/status.json` 公开 `online`、`version`、`offline_since`、`offline_for_s`，不含 Windows 名称。云端会话可以在后台循环查它，电脑一回来就接着干活。顶层的 `/status.json` 列出全部电脑；设着 `AGENT_TOKEN` 时，顶层还带着 `default` 的这几个字段，单台电脑时代的写法照常可用。
+- `/pc/<名称>/status.json` 需要主人会话、这台电脑的设备令牌或对应单机连接器的 Bearer 令牌。返回 `online`、`version`、`offline_since`、`offline_for_s`。匿名请求返回 401，不能据此判定离线。已有单机客户端使用自己的授权复查，没有状态访问权时请主人在管理中心确认。不要把凭据写进网址或聊天。
+- 顶层 `/status.json` 只向主人会话列出全部电脑。保留 `AGENT_TOKEN` 时，旧根地址的设备或连接器令牌只能读 default 自身的状态。公开的 `/health` 只能证明服务可响应。统一连接器通过指定目标的 `device_status` 检查可达性。
 - 电脑和中转之间的连接断一下（winhand 没重启）时，正在执行的调用不会丢：电脑重连后，从断开的地方接着发。每个调用最多保留 60 秒、8 MB。
 - 桌面端重新连接、换中转地址时，会停掉本机的 MCP 服务再起一台。之后经中转的回答照常完整：sse_starlette 有个全局退出标志，见到一台 uvicorn 服务关停就永久置上，置上后所有 SSE 回答一开头就断。所以起本机服务前，先关掉它的自动排空并复位（`relay_client.serve_local`，见 `codestable/issues/004-x-ff-隧道重启后经中转的回答被截断.md`）。
 

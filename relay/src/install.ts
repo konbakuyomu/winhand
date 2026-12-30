@@ -80,11 +80,11 @@ $online = $false
 if (-not $env:WINHAND_NO_START) {
   for ($i = 0; $i -lt 30 -and -not $online; $i++) {
     Start-Sleep -Seconds 2
-    try { $online = [bool](Invoke-RestMethod -Uri $pair.status_url -UseBasicParsing).online } catch {}
+    try { $online = [bool](Invoke-RestMethod -Uri $pair.status_url -Headers @{Authorization="Bearer $($pair.token)"} -MaximumRedirection 0 -UseBasicParsing).online } catch {}
   }
 }
 if ($online) { Say "电脑 $($pair.name) 已经连上中转。" } else { Say "装好了，但还没看到它连上：看托盘里 winhand 的状态，或打开 $relay 。" }
-Say '在 claude.ai 的「设置 → 连接器 → 添加自定义连接器」里填这个地址，授权时输入主人口令：'
+Say '在 AI 客户端的远程 MCP 设置中填写下方单机地址。统一连接器可在管理中心查看。'
 Write-Host "  $($pair.mcp_url)" -ForegroundColor Green
 }
 `;

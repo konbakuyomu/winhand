@@ -107,6 +107,7 @@ public sealed partial class MainWindow : Window
             _backendError = null;
             _restartAttempts = 0;
             ApplySnapshot(snapshot);
+            _workbenchVisible = null;
             if (_noticeTitle == BackendFailedTitle)
                 HideNotice(); // only its own notice: one about a caught UI error stays
         }
@@ -128,7 +129,6 @@ public sealed partial class MainWindow : Window
         if (_shuttingDown)
             return;
         _backendError = message;
-        HideSecret();
         RefreshStatus();
         ScheduleRestart();
     }
@@ -156,17 +156,28 @@ public sealed partial class MainWindow : Window
         _sessions = Json.Arr(snapshot, "sessions").ToList();
         ApplyMcp(Json.Obj(snapshot, "mcp"));
         ApplyApps(Json.Obj(snapshot, "apps"));
-        ApplySecrets(Json.Obj(snapshot, "secrets"));
         LoadActivity(Json.Arr(snapshot, "activity"));
         RenderSessions();
         RenderSettings();
         RenderOverview();
+        if (_currentPage == "pair")
+            RefreshPairing();
+        if (!_offeredSetup && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WINHAND_DESKTOP_INSTANCE")))
+        {
+            _offeredSetup = true;
+            if (!Json.Bool(_relay, "has_token") && string.IsNullOrEmpty(Json.Str(_relay, "url")))
+                ShowPage("pair");
+        }
     }
 
     private void OnBackendEvent(BackendEvent e)
     {
         switch (e.Name)
         {
+            case "approval":
+            case "approval_end":
+                HandleApproval(e.Name, e.Data);
+                break;
             case "status":
                 _status = e.Data;
                 RefreshStatus();
@@ -185,8 +196,8 @@ public sealed partial class MainWindow : Window
             case "apps":
                 ApplyApps(e.Data);
                 break;
-            case "secrets":
-                ApplySecrets(e.Data);
+            case "route":
+                OnRouteEvent(e.Data);
                 break;
         }
     }
@@ -292,16 +303,14 @@ public sealed partial class MainWindow : Window
     private void ShowPage(string page, bool fromNavigation = false)
     {
         _currentPage = page;
-        if (page != "secrets")
-            HideSecret();
         PageHost.Content = _pages[page];
         if (page == "apps")
             _ = RefreshAppsAsync(); // `winhand apps` or an edited file changes them without an event
-        if (page == "secrets")
-            _ = RefreshSecretsAsync(); // so does editing secrets.env by hand
+        if (page == "pair")
+            RefreshPairing();
         if (!fromNavigation)
             RootNavigation.SelectedItem = RootNavigation.MenuItems.Concat(RootNavigation.FooterMenuItems)
-                .OfType<NavigationViewItem>().First(i => (string)i.Tag == page);
+                .OfType<NavigationViewItem>().FirstOrDefault(i => (string)i.Tag == page);
         NavSessions.Visibility = _sessions.Any(s => Json.Str(s, "state") != "exited") || page == "sessions"
             ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -312,7 +321,7 @@ public sealed partial class MainWindow : Window
         _pages["activity"] = BuildActivity();
         _pages["sessions"] = BuildSessions();
         _pages["mcp"] = BuildMcp();
-        _pages["secrets"] = BuildSecretsSection();
+        _pages["pair"] = BuildPairing();
         _pages["apps"] = BuildAppsSection();
         _pages["relay"] = BuildRelay();
         _pages["settings"] = BuildSettings();
@@ -345,7 +354,6 @@ public sealed partial class MainWindow : Window
             return;
         // Closing the window keeps winhand running in the notification area.
         args.Cancel = true;
-        HideSecret();
         ShowWindow(_hwnd, SwHide);
     }
 
@@ -358,6 +366,7 @@ public sealed partial class MainWindow : Window
             new("打开 winhand", ShowMainWindow),
             null,
             new($"状态：{view.Label}", () => { }, Enabled: false),
+            new(IsControlPaused ? "恢复控制" : "暂停控制", () => _ = ToggleControlAsync(), Enabled: _backend.IsRunning),
             new("重新连接", () => _ = ReconnectAsync()),
             new("断开连接", () => _ = DisconnectAsync(), Enabled: _backend.IsRunning && state is "online" or "connecting" or "offline"),
             null,
@@ -375,6 +384,7 @@ public sealed partial class MainWindow : Window
         if (_shuttingDown)
             return;
         _shuttingDown = true;
+        _pairingStop?.Cancel();
         _ticker.Stop();
         await _backend.StopAsync();
         _tray.Dispose();

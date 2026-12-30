@@ -71,7 +71,7 @@ async def sign_in(
     form = {"handle": handle, "client": "e2e connector", "redirect": REDIRECT}
     # The consent binding cookie is `Secure` (as it must be in production); plain-HTTP
     # wrangler dev means we hand it back ourselves, like a browser would over HTTPS.
-    binding = {"Cookie": page.headers["set-cookie"].split(";")[0]}
+    binding = {"Cookie": page.headers["set-cookie"].split(";")[0], "Origin": BASE}
 
     if not quiet:  # wrong passphrases count towards the lockout (5 per 15 minutes)
         wrong = await http.post(f"{BASE}/authorize", data={**form, "passphrase": "nope", "action": "approve"},
@@ -131,15 +131,26 @@ async def many_sign_ins(http: httpx.AsyncClient) -> None:
           and not await signed_in(http, renewed.json()["access_token"]),
           "past 20 sign-ins, the oldest are signed out")
     check(await signed_in(http, newest[0]) and await signed_in(http, newest[-1]), "the newest 20 stay signed in")
-    check("Claude 登录：20 个" in (await http.get(f"{BASE}/")).text, "the status page counts the sign-ins")
+    login = await http.post(f"{BASE}/login", data={"passphrase": PASSPHRASE}, headers={"Origin": BASE})
+    check(login.status_code == 303, "the owner can open the private dashboard")
+    owner = {"Cookie": login.headers["set-cookie"].split(";")[0]}
+    private = await http.get(f"{BASE}/manage", headers=owner)
+    check(private.status_code == 200 and private.text.count('action="/revoke"') == 20,
+          "the owner sees one revocation control for each active sign-in")
+    check((await http.get(f"{BASE}/status.json")).status_code == 401, "anonymous status is unavailable")
 
     wrong = await http.post(f"{BASE}/signout", data={"passphrase": "nope"})
     check(wrong.status_code == 401 and "口令不对" in wrong.text and await signed_in(http, newest[-1]),
           "signing everyone out needs the passphrase")
     done = await http.post(f"{BASE}/signout", data={"passphrase": PASSPHRASE})
-    check(done.status_code == 200 and "已退出 20 个登录" in done.text and "Claude 登录：0 个" in done.text,
+    check(done.status_code == 200 and "已退出 20 个登录" in done.text and 'action="/revoke"' not in done.text,
           f"the owner signs every client out ({done.status_code})")
     check(not await signed_in(http, newest[-1]), "a signed-out token is refused")
+
+
+async def online(http: httpx.AsyncClient, token: str) -> bool:
+    status = await http.get(f"{BASE}/status.json", headers={"Authorization": f"Bearer {token}"})
+    return status.status_code == 200 and status.json().get("online") is True and "pcs" not in status.json()
 
 
 async def dropped_mid_stream(http: httpx.AsyncClient, rpc_headers: dict, ws_url: str) -> None:
@@ -223,7 +234,7 @@ async def resumed_across_a_drop(http: httpx.AsyncClient, token: str) -> None:
     agent = asyncio.create_task(run_forever(url, AGENT_TOKEN, mcp=build_server(Config()), stop=stop))
     try:
         for _ in range(100):
-            if "在线 · winhand" in (await http.get(f"{BASE}/")).text:
+            if await online(http, token):
                 break
             await asyncio.sleep(0.1)
         transport = StreamableHttpTransport(f"{BASE}/mcp", headers={"Authorization": f"Bearer {token}"})
@@ -306,10 +317,10 @@ async def main() -> None:
         check('"result"' in answered.text and "offline" not in answered.text,
               f"a call made during the reconnect is served once the agent is back ({answered.text[:120]})")
         for _ in range(100):
-            if "在线 · winhand" in (await http.get(f"{BASE}/")).text:
+            if await online(http, token):
                 break
             await asyncio.sleep(0.1)
-        check("在线 · winhand" in (await http.get(f"{BASE}/")).text, "status page shows the agent online")
+        check(await online(http, token), "the old connector can see its own online state")
 
         hooked = await http.post(hook_url, content=start, headers={
             "X-Winhand-Hook-Token": HOOK_TOKEN, "X-Winhand-Repo": "nobody/none", "content-type": "application/json"})

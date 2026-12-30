@@ -9,12 +9,18 @@ as npm.cmd, and paths with spaces, CJK characters or brackets.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 IS_WINDOWS = sys.platform == "win32"
+
+_CREDENTIAL = re.compile(
+    r"(?i)(?:^|_)(?:TOKEN|API_?KEY|PASSWORD|PASSWD|PASSPHRASE|SECRET(?:_ACCESS_KEY)?|"
+    r"PRIVATE_KEY|AUTHORIZATION|CREDENTIALS?)$"
+)
 
 # Variables that make CLI tools behave well when nobody is watching the screen.
 _QUIET_DEFAULTS = {
@@ -36,7 +42,7 @@ ENGLISH = {"DOTNET_CLI_UI_LANGUAGE": "en", "VSLANG": "1033", "LANGUAGE": "en"}
 def build_env(extra: dict[str, str] | None = None, *, terminal: bool = False) -> dict[str, str]:
     """Return a complete environment for a child process.
 
-    Starts from the full current environment (never a filtered copy), repairs the
+    Starts from the current environment, repairs the
     Windows variables that break cmd.exe and npm when missing, and applies
     non-interactive defaults unless the caller overrides them.
     """
@@ -61,6 +67,9 @@ def build_env(extra: dict[str, str] | None = None, *, terminal: bool = False) ->
     if not terminal:
         for key, value in _PLAIN_DEFAULTS.items():
             env.setdefault(key, value)
+    # Never restore credentials from the user's registry behind a caller's back.
+    # Explicit tool or server settings (including secrets=) are applied afterwards.
+    env = {key: value for key, value in env.items() if not _CREDENTIAL.search(key)}
     if extra:
         env.update({str(k): str(v) for k, v in extra.items()})
     return env

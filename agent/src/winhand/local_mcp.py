@@ -147,7 +147,7 @@ def services():
     if _own is None:
         from .mcp_bridge import Services
 
-        _own = Services(config.load().servers)
+        _own = Services(config.load().offered_servers)
         atexit.unregister(_stop_own)
         atexit.register(_stop_own)
     return _own
@@ -173,7 +173,7 @@ async def refresh() -> None:
         await reload_hook()
         return
     try:
-        entries = config.load().servers
+        entries = config.load().offered_servers
     except Exception:  # a file being edited may not parse yet: keep what runs
         return
     stale = services().configure(entries)

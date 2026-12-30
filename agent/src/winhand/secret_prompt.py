@@ -108,6 +108,7 @@ def _approval_dialog(root, request: dict) -> str:
     row.pack(fill="x")
     buttons = [
         tk.Button(row, text="拒绝", width=10, command=lambda: choose("deny")),
+        tk.Button(row, text="仅允许这次", command=lambda: choose("once")),
         tk.Button(row, text="允许到 WinHand 重启", command=lambda: choose("session")),
         tk.Button(row, text="一直允许", command=lambda: choose("always")),
     ]
@@ -176,7 +177,7 @@ def ask_approval(
         ensure_ascii=False,
     )
     value = _run_dialog(payload, timeout_s, on_shown=on_shown)
-    return value if value in ("deny", "session", "always") else "deny"
+    return value if value in ("deny", "once", "session", "always") else "deny"
 
 
 def _run_dialog(

@@ -162,6 +162,7 @@ _session: dict[str, float] = {}  # exe -> when allowed (time.time) until this pr
 _protected_until: dict[str, float] = {}  # password manager -> deadline (time.monotonic)
 _denied: dict[str, float] = {}  # exe -> when refused (time.monotonic)
 _pending: dict[str, Future] = {}  # exe -> the open dialog's answer
+inline_prompt: Callable[[App, str, float], bool] | None = None
 _opening: set[str] = set()  # exes whose dialog has started but is not on the screen yet
 _file: dict = {"stamp": None, "ask": True, "always": {}, "error": None}
 _listeners: list[Callable[[], None]] = []
@@ -467,13 +468,16 @@ def check(app: App, action: str, ask: Callable[[App, str, str | None], str] | No
     the dialog and wait for it up to WAIT_S."""
     key = normalize(app.exe)
     app = App(key, app.name, app.title, app.pid, app.console)
+    started_prompt = False
+    inline = inline_prompt if ask is None else None
     with _lock:  # deciding and opening the dialog at once: an answer cannot slip in between
         state = _status(key, app.console)
         left = _denied_left(key)
         future = None
-        if state == "ask":
+        if state == "ask" and inline is None:
             future = _pending.get(key)
             if future is None:
+                started_prompt = True
                 future = Future()
                 _pending[key] = future
                 if ask is None:  # the real dialog says when it is on the screen (fakes do not)
@@ -502,6 +506,10 @@ def check(app: App, action: str, ask: Callable[[App, str, str | None], str] | No
         )
     deadline = getattr(_call, "deadline", None)
     wait = WAIT_S if deadline is None else max(0.0, deadline - time.monotonic())
+    if inline is not None:
+        if wait > 0 and inline(app, action, wait):
+            return
+        raise NotOperable("This operation was not approved on the computer. Nothing was sent.")
     try:
         answer = future.result(timeout=wait)
     except FutureTimeout:
@@ -519,6 +527,10 @@ def check(app: App, action: str, ask: Callable[[App, str, str | None], str] | No
         ) from None
     if answer in ("session", "always"):
         return
+    if answer == "once":
+        if started_prompt:
+            return
+        raise NotOperable("Only the original request was approved. Nothing was sent for this request.")
     if answer == "deny":
         raise NotOperable(
             f"The person refused to let the AI operate {app.label}. Nothing was sent. Ask them in the "

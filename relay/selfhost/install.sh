@@ -52,13 +52,48 @@ cd "$DIR"
 
 # The relay as this server answers it (Caddy on 443), whatever the DNS says.
 status() {
-  curl -fsS --max-time 5 --resolve "$HOST:443:127.0.0.1" "https://$HOST/status.json" 2>/dev/null \
-    || curl -fsSk --max-time 5 --resolve "$HOST:443:127.0.0.1" "https://$HOST/status.json" 2>/dev/null
+  # The previous image may still expose only the original status endpoint.
+  local endpoint body header opt
+  for endpoint in _upgrade-health status.json; do
+    header=""
+    if [ "$endpoint" = _upgrade-health ]; then
+      [ -s secrets/proxy-token ] || continue
+      header="X-Winhand-Upgrade: $(cat secrets/proxy-token)"
+    fi
+    for opt in -fsS -fsSk; do
+      # No credentials in argv. Never send the local header through an HTTP proxy.
+      if body=$(printf '%s\n' "$header" | curl -q "$opt" --noproxy '*' --header @- --max-time 5 \
+          --resolve "$HOST:443:127.0.0.1" "https://$HOST/$endpoint" 2>/dev/null); then
+        case "$body" in
+          *'"pcs":['*']}') printf '%s\n' "$body"; return 0 ;;
+          '{"online":true,'*|'{"online":false,'*) printf '%s\n' "$body"; return 0 ;;
+        esac
+      fi
+    done
+  done
+  return 1
+}
+# Both generations emit compact JSON with name immediately before online.
+# Names have a fixed alphabet. The pre-multi-PC root described only default.
+online_names() {
+  case "$1" in
+    *'"pcs":['*) printf '%s\n' "$1" | tr '{' '\n' | sed -nE 's/^"name":"([a-z0-9-]+)","online":true[,}].*/\1/p' ;;
+    '{"online":true,'*) printf 'default\n' ;;
+  esac
+}
+reconnected() {
+  local body current name
+  body=$(status) || return 1
+  current=$(online_names "$body")
+  for name in $ONLINE_BEFORE; do
+    grep -Fxq -- "$name" <<< "$current" || return 1
+  done
 }
 UPGRADE=""; ONLINE_BEFORE=""
 if [ -f compose.yaml ]; then
   UPGRADE=1
-  if status | grep -q '"online":true'; then ONLINE_BEFORE=1; fi
+  if before=$(status); then ONLINE_BEFORE=$(online_names "$before")
+  else say "previous relay status unavailable; only service recovery can be checked"; fi
 fi
 
 # 1. The relay's code (only relay/ of the repository).
@@ -117,7 +152,7 @@ printf 'WINHAND_HOST=%s\nPROXY_TOKEN=%s\nWINHAND_IMAGE=winhand-relay:local\n' "$
 [ ! -s secrets/hook-token ] || printf 'HOOK_TOKEN_FILE=/run/secrets/hook-token\n' >> .env
 cp code/selfhost/compose.yaml code/selfhost/Caddyfile .
 
-# 5. Start, and check: the relay answers, and a computer that was online is back (its reconnect
+# 5. Start, and check: the relay answers, and every computer previously online is back (its reconnect
 #    attempts back off to 30 s, so give it a few minutes).
 healthy() {
   local i
@@ -125,7 +160,7 @@ healthy() {
   status >/dev/null || return 1
   [ -n "$ONLINE_BEFORE" ] || return 0
   for i in $(seq 1 120); do
-    if status | grep -q '"online":true'; then return 0; fi
+    if reconnected; then return 0; fi
     sleep 2
   done
   return 1
@@ -156,4 +191,4 @@ fi
 if [ -n "$NEW_HOOK" ]; then
   say "hook token made in $DIR/secrets/hook-token (not printed: read it there and put the same value in the cloud environment's Network secret, see docs/rules-and-guards.md)"
 fi
-say "next: open https://$HOST/ , pair a computer and run the command it gives in that computer's PowerShell."
+say "next: open https://$HOST/ for Windows setup and pairing. PowerShell installation is also available."

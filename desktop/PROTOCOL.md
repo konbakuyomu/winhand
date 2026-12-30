@@ -16,11 +16,15 @@
 
 | 方法 | 参数 | 结果 |
 | --- | --- | --- |
-| `initialize` | `protocol_version: 1`，`connect?: bool`（默认 true，立即连接中转） | `protocol_version` + 快照 |
+| `initialize` | `protocol_version: 1`，`connect?: bool`（默认 true），`include_secrets?: bool`（旧客户端默认 true，当前桌面端传 false） | `protocol_version` + 快照 |
 | `get_state` | — | 快照 |
-| `set_relay` | `url`（ws:// 或 wss://），`token?`（留空沿用原令牌），`proxy?`（可选：`http(s)://`、`socks5://` 或 `ssh://<主机别名>`，留空表示直连） | 保存到 config.toml 并重连，返回快照 |
+| `set_relay` | `url`、`token?`、`proxy?`、`only_if_unpaired?` | 保存到 config.toml 并重连。向导传 `only_if_unpaired=true`，已有中转配置或文件发生变化时返回 `already_configured`，不覆盖。手动诊断可用 ws 或 wss，令牌留空沿用原值，代理可用 http(s)、socks5 或 ssh，留空直连 |
 | `reconnect` | — | `{status}` |
 | `disconnect` | — | `{status}`，状态变为 `paused` |
+| `set_control_paused` | `paused: bool` | `{status}`，保留中转连接。暂停拦截新请求，不重放被拒的操作，不回滚已经执行的动作 |
+| `show_workbench` | `visible: bool` | `{ok}`，显示工作台时可在页内审批，离开时结束待答请求 |
+| `answer_once` | `id`、`allow: bool` | `{ok}`，仅裁决对应的一次申请。重复或过期回复返回 `expired` |
+| `mcp_set_gateway` | `enabled: bool` | 启停第三方网关，保留服务配置，返回服务状态 |
 | `stop_session` | `id`，`force?` | 会话停止结果 |
 | `mcp_list` | — | 本机 MCP 服务状态 + `candidates[]`（其他客户端里配置、可导入的服务：`name`、`source`、`summary`、`already`，`internal` 表示该客户端自带的内部组件，默认不导入） |
 | `mcp_save` | `entry{name,command,args[],env{},cwd,url,headers{},enabled,description,startup_timeout_s,idle_stop_minutes,call_timeout_s?,repair_env?}`，`original_name?`（修改时） | 保存到 config.toml，返回本机 MCP 服务状态。没给 `call_timeout_s`、`repair_env` 时保留原值 |
@@ -59,7 +63,7 @@
 - `file`：密钥库文件的路径；`error?`：读不了时的说明；
 - `items[{name,chars}]`：按名字排序，`chars` 是值的长度。这里从不带值，值只由 `secrets_reveal` 给出。
 
-App 显示值时把窗口设为不进屏幕截图（`SetWindowDisplayAffinity` 的 `WDA_EXCLUDEFROMCAPTURE`），30 秒后、离开密钥页、隐藏窗口或后端断开时自动隐藏并调用 `secrets_hide`；复制时不进剪贴板历史，也不跨设备同步。
+上述密钥接口供旧客户端兼容。当前桌面端已撤下密钥页，初始化传 `include_secrets=false`，快照省略 `secrets`，后台也不推送密钥库变化。旧存储未迁移或删除。
 
 ## 事件
 
@@ -78,8 +82,11 @@ App 显示值时把窗口设为不进屏幕截图（`SetWindowDisplayAffinity` �
   - `replaced`：被另一个 agent 接管，不再自动重连
   - `conflict`：终端里已有 `winhand connect`
   - `paused`：手动断开
+- `status.control_paused` 单独表示暂停控制，连接仍可保持 `online`。
+- `route` 带请求 `id`、来源短标识 `client`、`time` 与 `phase`。请求和回答分别是 `request`、`response`，另有 `blocked`、`pending`、`cancelled`、`failed`。只表达本机观察到的阶段，不把心跳当成请求。
+- `approval`、`approval_end` 按审批 `id` 显示和撤下待处理项。并发申请即使程序相同，也要分别裁决。
 - `activity`：时间线条目，用 `id` 去重或更新。字段：`id`、`t`（Unix 秒）、`kind`（`tool` / `connection` / `session` / `mcp` / `transfer` / `settings`）、`title`、`status`（`running` / `ok` / `error` 或连接状态）、`args`（截断预览，env/token 已隐藏）、`duration_ms`、`summary`。工具调用先发出 `running`，结束后以同一 `id` 发出 `ok` 或 `error`。只有结束的条目写入 `~/.winhand/activity/YYYY-MM-DD.jsonl`。
 - `mcp`：本机 MCP 服务的配置或运行状态变化，`data` 同上。通过这些服务的工具调用也进入 `activity`，`title` 为 `服务名 · 工具名`，并带 `server` 字段。
 - `sessions`：会话列表变化（新增、结束、状态或是否有未读输出变化），`data.sessions` 为完整列表。
-- `secrets`：密钥库变化（AI 用 `secret_prompt(key=...)` 让人输入了新密钥，或 App 增删改），`data` 同密钥库状态。手动改文件不会推送；App 打开密钥页时调用 `secrets_list` 重新获取。
+- `secrets` 为旧客户端兼容事件，`data` 同密钥库状态。手动改文件不会触发推送。
 - `apps`：这个后端里的程序授权变化（人回答了授权弹窗、在程序授权页增删或开关），`data` 同程序授权状态。命令行 `winhand apps` 或手动改文件不会推送；App 打开程序授权页时调用 `apps_get` 重新获取。

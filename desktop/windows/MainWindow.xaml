@@ -47,19 +47,8 @@
           <muxc:NavigationViewItem.Icon><FontIcon Glyph="&#xE756;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="16" /></muxc:NavigationViewItem.Icon>
           <muxc:NavigationViewItem.InfoBadge><InfoBadge x:Name="SessionsBadge" Value="0" /></muxc:NavigationViewItem.InfoBadge>
         </muxc:NavigationViewItem>
-        <muxc:NavigationViewItem Content="MCP 服务" Tag="mcp">
-          <muxc:NavigationViewItem.Icon><FontIcon Glyph="&#xE71B;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="16" /></muxc:NavigationViewItem.Icon>
-        </muxc:NavigationViewItem>
-        <muxc:NavigationViewItemSeparator />
-        <muxc:NavigationViewItemHeader Content="安全与连接" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-        <muxc:NavigationViewItem Content="密钥" Tag="secrets">
-          <muxc:NavigationViewItem.Icon><FontIcon Glyph="&#xE8D7;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="16" /></muxc:NavigationViewItem.Icon>
-        </muxc:NavigationViewItem>
-        <muxc:NavigationViewItem Content="程序授权" Tag="apps">
+        <muxc:NavigationViewItem Content="安全" Tag="apps">
           <muxc:NavigationViewItem.Icon><FontIcon Glyph="&#xEA18;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="16" /></muxc:NavigationViewItem.Icon>
-        </muxc:NavigationViewItem>
-        <muxc:NavigationViewItem Content="中转" Tag="relay">
-          <muxc:NavigationViewItem.Icon><FontIcon Glyph="&#xE753;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="16" /></muxc:NavigationViewItem.Icon>
         </muxc:NavigationViewItem>
       </muxc:NavigationView.MenuItems>
       <muxc:NavigationView.FooterMenuItems>

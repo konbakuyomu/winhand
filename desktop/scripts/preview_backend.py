@@ -29,7 +29,7 @@ state = {
     "secrets": {"file": home + r"\secrets.env", "items": []},
     "apps": {"enabled": True, "file": home + r"\desktop-apps.toml", "always": [],
              "session": [], "denied": [], "terminals": [], "running": []},
-    "mcp": {"base_url": None, "servers": []},
+    "mcp": {"base_url": None, "servers": [], "gateway_enabled": False},
 }
 secret_values = {}
 candidates = []
@@ -98,6 +98,7 @@ if scenario == "default":
                         ("msedge.exe", "演示页面"), ("code.exe", "preview — Code"),
                         ("photos.exe", "演示图片"), ("demo-editor.exe", "演示编辑器")]]
     state["mcp"]["base_url"] = "https://relay.example.com/mcp"
+    state["mcp"]["gateway_enabled"] = True
     state["mcp"]["servers"] = [server_entry(n, s) for n, s in
                                [("demo-files", "running"), ("demo-docs", "stopped"),
                                 ("demo-camera", "starting"), ("demo-build", "error"),
@@ -126,6 +127,9 @@ def handle(method, params):
                 state["status"]["state"] = "paused"
             events.append(("status", state["status"]))
         return ({"protocol_version": 1, **state} if method == "initialize" else state), events
+    if method == "set_control_paused":
+        state["status"]["control_paused"] = params["paused"]
+        return {"status": state["status"]}, events
     if method in ("set_relay", "reconnect", "disconnect"):
         if method == "set_relay":
             url = params["url"]
@@ -207,6 +211,9 @@ def handle(method, params):
     if method.startswith("mcp_"):
         mcp = state["mcp"]
         servers = mcp["servers"]
+        if method == "mcp_set_gateway":
+            mcp["gateway_enabled"] = bool(params["enabled"])
+            return mcp
         if method == "mcp_list":
             return {**mcp, "candidates": candidates}, events
         if method == "mcp_save":

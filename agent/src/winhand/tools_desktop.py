@@ -1555,6 +1555,13 @@ def register(mcp: FastMCP) -> None:
                 "variables, you never see the values (not for elevated jobs)"
             ),
         ] = None,
+        harmonia: Annotated[
+            list[str] | None,
+            Field(
+                description="Only named Vault/NAME variables via Harmonia. Check job_status during approval. "
+                "UTF-8 output only. No elevated, keep or secrets."
+            ),
+        ] = None,
         timeout_s: Annotated[
             float | None,
             Field(gt=0, description="End the job and every process it started after this many seconds"),
@@ -1592,6 +1599,25 @@ def register(mcp: FastMCP) -> None:
         never pass through a PowerShell pipe."""
 
         def work():
+            if harmonia is not None:
+                from . import protected
+
+                if elevated or keep or secrets or (stdin is not None and stdin_file is not None):
+                    return {"error": "Harmonia cannot use elevated, keep, local secrets or two stdin sources"}
+                return protected.start(
+                    command,
+                    args,
+                    cwd,
+                    harmonia,
+                    timeout_s=timeout_s,
+                    stdin=stdin,
+                    shell=shell,
+                    name=name,
+                    keep_awake=keep_awake,
+                    stdin_file=stdin_file,
+                    after=after,
+                    quiet_ok_s=quiet_ok_s,
+                )
             try:
                 env = secret_store.load(list(secrets or []))
             except secret_store.SecretError as exc:

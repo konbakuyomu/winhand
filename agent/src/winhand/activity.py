@@ -155,7 +155,7 @@ class ToolActivity(Middleware):
 
     async def on_call_tool(self, context: MiddlewareContext, call_next):
         message = context.message
-        args = mask(preview(message.arguments or {}))
+        args = preview(mask(message.arguments or {}))
         wrapper = self._wrapper.get()
         if wrapper is not None:
             wrapper.update(title=message.name, args=args)
@@ -181,7 +181,7 @@ class ToolActivity(Middleware):
                     **entry,
                     "status": "error",
                     "duration_ms": round((time.time() - started) * 1000),
-                    "summary": f"{type(exc).__name__}: {exc}"[:PREVIEW_CHARS],
+                    "summary": mask(f"{type(exc).__name__}: {exc}")[:PREVIEW_CHARS],
                 }
             )
             raise

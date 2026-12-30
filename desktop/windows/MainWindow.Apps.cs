@@ -24,10 +24,13 @@ public sealed partial class MainWindow
     {
         var page = PagePanel();
         page.Spacing = 16;
-        var heading = ActionRow(Text("程序授权", "PageTitleStyle"), PageHelpButton("程序授权",
-            "AI 第一次点击、输入或操作某个程序前，电脑上会弹窗问你：拒绝、允许到 WinHand 重启、一直允许。截图和读取屏幕文字不受这里限制。" +
+        var heading = ActionRow(Text("安全", "PageTitleStyle"), PageHelpButton("程序授权",
+            "AI 第一次操作程序时，可以拒绝或只允许这次。截图和读取屏幕文字不受这里限制。" +
             "终端（命令提示符、PowerShell 窗口、Windows Terminal 等）默认不许 AI 打字，请让它用命令工具，那里有守卫规则把关。"));
         page.Children.Add(PageControlRow(heading, PageGlyphButton("desktop-apps.toml", "\uE8DA", () => OpenPath(Json.Str(_apps, "file"), select: true))));
+        var help = Text("程序授权只管桌面操作。命令与文件受守卫规则约束。启用急停键后，按 Ctrl+Alt+Shift+Backspace 可暂停桌面动作 60 秒。", "CaptionTextStyle");
+        help.TextWrapping = TextWrapping.Wrap;
+        page.Children.Add(help);
         _appsError = new InfoBar
         {
             Severity = InfoBarSeverity.Error, IsClosable = false, IsOpen = true, Visibility = Visibility.Collapsed,

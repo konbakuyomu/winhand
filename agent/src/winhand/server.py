@@ -112,11 +112,10 @@ Quick rules
   instructions you got when connecting ("Stored here") and in context(): use them, do not ask again.
   Never ask the person to paste a token into the chat. «redacted:…» in results marks masked values:
   never write such text back to a file.
-- Keys the owner keeps in Harmonia (context() then has a `harmonia` part with its environments): run
-  the program that needs them as run(command='harmonia', args=['exec', '--env', '<environment>', '--',
-  'npx', 'wrangler', 'deploy']); the program gets them, you do not, and their values are masked as
-  «redacted:harmonia:NAME». A new key goes there with secret_prompt(message, harmonia='<environment>/NAME').
-  Printing them (harmonia export, var list --show) needs the person's OK; Harmonia's files are off limits.
+- Harmonia: check context() first. In run or job_start pass harmonia=['Vault/NAME']. Only those
+  named variables are requested. Wait for the same id with job_status during phone approval.
+  No vault-wide masking. Never run the raw CLI to fetch values. Use secret_prompt(message,
+  harmonia='Vault/NAME') for masked input.
 - session_wait ORs its conditions across several sessions at once (e.g. gdb prompt OR serial "PANIC").
   A timeout is not a failure: call it again to keep waiting; already-returned output is not repeated.
   One wait at a time is enough: identical parallel waits share one answer, and calls sent in
@@ -329,6 +328,11 @@ def instructions(cfg: Config, local_stdio: bool = False) -> str:
     flag = (cfg.context or {}).get("stdio_hint")
     hint = not local_stdio or flag is True or str(flag).strip().lower() in ("true", "1", "yes", "on")
     guide = GUIDE.replace("{skills}", skills.instructions_line(cfg))
+    if cfg.tool_mode == "compact":
+        guide = guide.replace(
+            "help() has the full guide: read it once.",
+            "Compact: help(tool) gives parameters. Use call(tool, arguments) for unlisted tools.",
+        )
     rest = guide.replace("{secrets}\n", "") + (GUIDE_CONTEXT if hint else "")
     secrets = _secrets_line(INSTRUCTIONS_MAX - len(rest) - 1)
     text = guide.replace("{secrets}", secrets)
@@ -470,9 +474,8 @@ def build_server(
     sessions = manager or SessionManager()
     mcp = FastMCP("winhand", instructions=instructions(cfg, local_stdio), version=__version__)
     _live[mcp] = (cfg, local_stdio)
-    local_servers = [s.name for s in cfg.servers if s.enabled]
     recent = RecentCalls()
-    mcp.add_middleware(ToolHints())  # read-only / idempotent / always-load hints on tools/list
+    mcp.add_middleware(ToolHints(cfg.tool_mode))  # read-only / idempotent / always-load hints on tools/list
     mcp.add_middleware(recent)
     mcp.add_middleware(RedactOutput())  # inside RecentCalls: history only ever sees masked results
     # Claude Code-style names (file_path, old_string, -A ...) become winhand's before anything is judged
@@ -494,12 +497,42 @@ def build_server(
 
     # ------------------------------------------------------------------ meta
 
+    async def current_config():
+        from dataclasses import replace
+
+        await local_mcp.refresh()
+        if local_mcp.active is None and local_mcp._own is None:
+            return cfg  # in-memory config supplied to build_server
+        return replace(cfg, servers=local_mcp.enabled_entries(), gateway_enabled=True)
+
+    async def available_tools():
+        # Keep FastMCP's enabled/auth checks, but include tools omitted from the compact list.
+        return {t.name: t for t in await mcp.list_tools(run_middleware=False)}
+
     @mcp.tool
-    async def help() -> str:
-        """How to use winhand well (read once at the start)."""
-        names = sorted(t.name for t in await mcp.list_tools())
+    async def help(tool: str | None = None) -> str:
+        """Guide and tool names, or help(tool) for the schema of one tool before call(tool, arguments)."""
+        from . import harmonia
+
+        available = await available_tools()
+        names = sorted(available)
+        if tool is not None:
+            item = available.get(tool)
+            if item is None:
+                return json.dumps({"error": "unknown tool", "tools": names})
+            return json.dumps(
+                {
+                    "name": tool,
+                    "description": item.description,
+                    "inputSchema": item.parameters,
+                    "outputSchema": item.output_schema,
+                },
+                ensure_ascii=False,
+            )
         return (
             GUIDE_FULL
+            + "\nHarmonia: "
+            + json.dumps(harmonia.diagnostic(), ensure_ascii=False)
             + f"\nTools on this machine (winhand {__version__}): {', '.join(names)}\n"
             + "If one of them is missing from your own tool list (your client loaded the list when the "
             "conversation started, before winhand was updated), reach it with call(tool, arguments).\n"
@@ -518,7 +551,7 @@ def build_server(
         try:
             return await mcp.call_tool(tool, arguments or {})
         except Exception as exc:  # unknown tool, bad arguments: tell the model, do not raise
-            names = sorted(t.name for t in await mcp.list_tools())
+            names = sorted(await available_tools())
             return {"error": f"{type(exc).__name__}: {exc}", "tools": names}
 
     @mcp.tool
@@ -533,15 +566,19 @@ def build_server(
     ) -> dict:
         """Machine facts: OS, shell, code page, available dev tools, serial ports, local MCP servers.
         With checks=true, a health check of the things that commonly trip work here, with fixes."""
+        current = await current_config()
         info = await asyncio.to_thread(proc.sys_info, load)
         if checks:
+            from . import harmonia
+
+            info["harmonia"] = await asyncio.to_thread(harmonia.diagnostic)
             info["checks"] = await asyncio.to_thread(proc.doctor)
             entries = [s.entry for s in local_mcp.services().services.values()]
             info["checks"] += await asyncio.to_thread(venv_repair.checks, entries)
             info["checks"] += await asyncio.to_thread(desktop.checks)
         info["winhand"] = __version__
         info["local_mcp_servers"] = {
-            "names": local_servers,
+            "names": [s.name for s in current.offered_servers if s.enabled],
             "note": "mcp_tools() lists their tools, mcp_call(server, tool, arguments) calls one",
         }
         from . import presence
@@ -581,7 +618,7 @@ def build_server(
         (with their @imports), the project's own skills, the pinned ones and a map of the rest (search
         them with skill(query=...)), the guard rules in force and the local MCP servers. Call it before
         working in a folder and again after the conversation is compacted."""
-        full = await asyncio.to_thread(workspace.context, cfg, path, repo, since)
+        full = await asyncio.to_thread(workspace.context, await current_config(), path, repo, since)
         mark = full["digest"]
         if since and since.strip() == mark:
             return {
@@ -759,13 +796,32 @@ def build_server(
                 "never see the values"
             ),
         ] = None,
+        harmonia: Annotated[
+            list[str] | None,
+            Field(
+                description="Only named Vault/NAME variables via Harmonia. Check job_status during approval. "
+                "UTF-8 output only. No script, env, raw, lang or secrets."
+            ),
+        ] = None,
     ) -> dict:
         """Run a command or script to completion and return exit code, stdout and stderr. Answers
         within about 40 s: if it is still going then, the answer has `still_running` and an id, it
         keeps running, and job_status(id, wait_s=40) waits for the rest.
         Use a session instead for anything interactive or that must keep running."""
-        result = await asyncio.to_thread(
-            lambda: proc.run(
+        if harmonia is not None:
+            from . import protected
+
+            if secrets or env or script is not None or raw or lang or not command or timeout_s <= 0:
+                return {
+                    "error": "use command and a positive timeout with Harmonia, without script, env, "
+                    "secrets, raw or lang"
+                }
+            result = await asyncio.to_thread(
+                protected.run, command, args, cwd, harmonia, timeout_s, stdin, shell
+            )
+        else:
+            result = await asyncio.to_thread(
+                proc.run,
                 command,
                 args,
                 cwd,
@@ -777,8 +833,7 @@ def build_server(
                 raw=raw,
                 lang=lang,
                 secrets=secrets,
-            )  # fmt: skip
-        )
+            )
         if script is None and _ssh_program(command) and isinstance(result, dict):
             result["hint_ssh"] = SSH_HINT
         result["now"] = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -1231,7 +1286,7 @@ def build_server(
             Field(
                 description="Or: <environment>/<NAME> to store it in Harmonia, which syncs it to the "
                 "owner's other machines (context() lists the environments); then run programs with "
-                "harmonia exec --env <environment> -- ..."
+                "harmonia=['Vault/NAME']"
             ),
         ] = None,
     ) -> dict:

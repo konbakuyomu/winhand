@@ -1,6 +1,6 @@
 param(
     [string]$OutDir = (Join-Path $PSScriptRoot '..\out\preview\shots'),
-    [string[]]$Pages = @('overview', 'activity', 'sessions', 'mcp', 'secrets', 'apps', 'relay', 'settings'),
+    [string[]]$Pages = @('overview', 'activity', 'sessions', 'mcp', 'pair', 'apps', 'relay', 'settings'),
     [ValidateSet('default', 'empty')][string]$Scenario = 'default',
     [ValidateSet('light', 'dark')][string]$Theme = 'light',
     [string]$State = '',  # WINHAND_DESKTOP_STATE: comma-separated flags a page shows for its screenshot

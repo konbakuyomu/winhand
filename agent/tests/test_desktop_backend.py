@@ -66,7 +66,8 @@ async def test_backend_reports_status_and_follows_relay_settings(tmp_path):
     server, url = await _start(relay)
     backend = await spawn(tmp_path)
     try:
-        init = (await backend.call("initialize", protocol_version=1))["result"]
+        init = (await backend.call("initialize", protocol_version=1, include_secrets=False))["result"]
+        assert "secrets" not in init
         assert init["protocol_version"] == 1 and init["generation"]
         assert init["status"]["state"] == "unconfigured"
         assert init["paths"]["home"] == str(tmp_path)
@@ -74,9 +75,14 @@ async def test_backend_reports_status_and_follows_relay_settings(tmp_path):
         bad = await backend.call("set_relay", url="https://nope", token="tok")
         assert bad["error"]["code"] == "invalid_url"
 
-        await backend.call("set_relay", url=url, token="tok")
+        await backend.call("set_relay", url=url, token="tok", only_if_unpaired=True)
         online = await backend.event("status", lambda d: d["state"] == "online")
         assert online["relay"] == "127.0.0.1" and online["generation"] == init["generation"]
+        rejected = await backend.call("set_relay", url=url, token="wrong", only_if_unpaired=True)
+        assert rejected["error"]["code"] == "already_configured"
+        for pause in (True, False):
+            status = (await backend.call("set_control_paused", paused=pause))["result"]["status"]
+            assert status["state"] == "online" and status["control_paused"] is pause
         assert relay.connections == 1
         saved = tomllib.loads((tmp_path / "config.toml").read_text(encoding="utf-8"))
         assert saved["relay"] == {"url": url, "device_token": "tok"}
@@ -175,7 +181,12 @@ async def test_local_mcp_servers_are_managed_from_the_app(tmp_path):
     backend = BackendProcess(proc)
     try:
         init = (await backend.call("initialize", protocol_version=1, connect=False))["result"]
-        assert init["mcp"] == {"base_url": "https://relay.example/mcp", "servers": []}
+        assert init["mcp"] == {
+            "base_url": "https://relay.example/mcp",
+            "servers": [],
+            "gateway_enabled": False,
+        }
+        assert (await backend.call("mcp_set_gateway", enabled=True))["result"]["gateway_enabled"]
 
         entry = {
             "name": "fake",

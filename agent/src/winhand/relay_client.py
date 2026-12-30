@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -305,6 +307,38 @@ class Calls:
             self._forget(rid)
 
 
+request_source = ContextVar("winhand_request_source", default="")
+
+
+def _source(request: dict) -> str:
+    headers = dict(request.get("headers", []))
+    grant = headers.get("x-winhand-grant", "")
+    if grant:
+        return grant[-8:]
+    ref = headers.get("x-winhand-client", "")
+    return hashlib.sha256(ref.encode()).hexdigest()[:8] if ref else ""
+
+
+class RemoteControl:
+    """Pause new requests without disconnecting the agent or restarting active jobs."""
+
+    def __init__(self, notify: Callable[[dict], None]) -> None:
+        self.notify = notify
+        self.paused = False
+        self.revision = 0
+        self.changed = asyncio.Event()
+
+    def set_paused(self, paused: bool) -> None:
+        if self.paused != paused:
+            self.revision += 1
+            self.paused = paused
+            self.changed.set()
+
+    def report(self, rid: str, request: dict, phase: str) -> None:
+        # Correlate requests without recording headers, bodies, paths or tokens.
+        self.notify({"id": rid, "client": _source(request), "phase": phase, "time": time.time()})
+
+
 class Tunnel:
     """Serves relay frames arriving on one WebSocket connection."""
 
@@ -314,8 +348,12 @@ class Tunnel:
         http: httpx.AsyncClient,
         calls: Calls | None = None,
         secret: str | None = None,
+        control: RemoteControl | None = None,
+        mcp=None,
     ) -> None:
         self.ws = ws
+        self.control = control
+        self.mcp = mcp
         self.http = http
         self.secret = secret  # proves to the local port that a request comes through the tunnel
         self.calls = calls if calls is not None else Calls()
@@ -339,17 +377,26 @@ class Tunnel:
     async def run(self) -> None:
         receiver = asyncio.create_task(self._receive())
         keepalive = asyncio.create_task(self._keepalive())
+        watchers = {receiver, keepalive}
+        if self.control:
+            watchers.add(asyncio.create_task(self._report_control()))
         try:
-            done, _ = await asyncio.wait({receiver, keepalive}, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(watchers, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
         finally:
-            tasks = [receiver, keepalive, *self._jobs]
+            tasks = [*watchers, *self._jobs]
             for task in tasks:
                 task.cancel()
             ended = self.calls.disconnected(self)
             await asyncio.gather(*tasks, *ended, return_exceptions=True)
             self.requests.clear()
+
+    async def _report_control(self):
+        while self.control:
+            self.control.changed.clear()
+            await self.send({"type": "control", "paused": self.control.paused})
+            await self.control.changed.wait()
 
     def _spawn(self, coro) -> None:
         job = asyncio.create_task(coro)
@@ -371,6 +418,10 @@ class Tunnel:
         kind, rid = frame.get("type"), frame.get("id")
         if kind == "req":
             self.requests[rid] = {**frame, "body": bytearray()}
+            if self.control:
+                self.requests[rid]["allowed_revision"] = (
+                    None if self.control.paused else self.control.revision
+                )
         elif kind == "req_body" and rid in self.requests:
             self.requests[rid]["body"] += base64.b64decode(frame["data"])
         elif kind == "req_end" and rid in self.requests:
@@ -389,11 +440,34 @@ class Tunnel:
     async def _serve(self, rid: str, request: dict) -> None:
         from .mcp_bridge import LocalSecretOnly
 
+        control = self.control
+        request_source.set(_source(request))
+        if control:
+            if control.paused or request.get("allowed_revision") != control.revision:
+                control.report(rid, request, "blocked")
+                await self.calls.emit(rid, {"type": "head", "id": rid, "status": 403, "headers": []}, self)
+                await self.calls.emit(
+                    rid,
+                    {
+                        "type": "body",
+                        "id": rid,
+                        "data": base64.b64encode(b"Remote control paused on this computer").decode(),
+                    },
+                    self,
+                )
+                await self.calls.emit(rid, {"type": "end", "id": rid}, self)
+                return
+            control.report(rid, request, "request")
         drop = ("host", LocalSecretOnly.HEADER)
         headers = [(k, v) for k, v in request["headers"] if k.lower() not in drop]
         if self.secret:
             headers.append((LocalSecretOnly.HEADER, self.secret))
         try:
+            if request["path"] == "/scoped" or any(k.lower() == "x-winhand-access" for k, _ in headers):
+                await self._scoped(rid, request)
+                if control:
+                    control.report(rid, request, "response" if self.calls.route.get(rid) else "pending")
+                return
             async with self.http.stream(
                 request["method"], request["path"], headers=headers, content=bytes(request["body"])
             ) as response:
@@ -406,13 +480,47 @@ class Tunnel:
                         frame = {"type": "body", "id": rid, "data": base64.b64encode(part).decode()}
                         await self.calls.emit(rid, frame, self)
                 await self.calls.emit(rid, {"type": "end", "id": rid}, self)
+                if control:
+                    control.report(rid, request, "response" if self.calls.route.get(rid) else "pending")
         except asyncio.CancelledError:
+            if control:
+                control.report(rid, request, "cancelled")
             raise
         except Exception as exc:  # report instead of leaving the caller hanging
+            if control:
+                control.report(rid, request, "failed")
             log.warning("request %s failed: %s", rid, exc)
             with contextlib.suppress(Exception):
                 frame = {"type": "error", "id": rid, "message": f"winhand agent error: {exc}"}
                 await self.calls.emit(rid, frame, self)
+
+    async def _scoped(self, rid: str, request: dict) -> None:
+        from .scoped import execute
+
+        headers = {k.lower(): v for k, v in request["headers"]}
+        access = headers.get("x-winhand-access")
+        if (
+            request["method"] != "POST"
+            or request["path"] != "/scoped"
+            or access not in ("read", "full")
+            or not all(headers.get("x-winhand-" + k) for k in ("client", "target", "grant"))
+        ):
+            await self.calls.emit(rid, {"type": "head", "id": rid, "status": 403, "headers": []}, self)
+        else:
+            result = await execute(self.mcp, access, request["body"])
+            raw = json.dumps(result, ensure_ascii=False).encode()
+            await self.calls.emit(
+                rid,
+                {"type": "head", "id": rid, "status": 200, "headers": [["content-type", "application/json"]]},
+                self,
+            )
+            for i in range(0, len(raw), CHUNK_BYTES):
+                await self.calls.emit(
+                    rid,
+                    {"type": "body", "id": rid, "data": base64.b64encode(raw[i : i + CHUNK_BYTES]).decode()},
+                    self,
+                )
+        await self.calls.emit(rid, {"type": "end", "id": rid}, self)
 
     async def _keepalive(self) -> None:
         recovering = False
@@ -528,6 +636,7 @@ async def serve_local(app, port: int) -> tuple[uvicorn.Server, asyncio.Task]:
 def hello_frame(pending: list[str] | None = None) -> dict:
     return {
         "type": "hello",
+        "scoped": 1,
         "version": __version__,
         "hostname": socket.gethostname(),
         "platform": f"{platform.system()} {platform.release()}",
@@ -605,6 +714,7 @@ async def run_tunnel(
     services=None,
     stop: asyncio.Event | None = None,
     on_status: StatusCallback | None = None,
+    control: RemoteControl | None = None,
 ) -> None:
     """The reconnect loop. `on_status(state, **detail)` hears every transition:
     connecting, online, offline, refused, replaced, stopped."""
@@ -674,7 +784,7 @@ async def run_tunnel(
                         connected_at = time.monotonic()
                         await ws.send(json.dumps(hello_frame(calls.pending())))
                         status("online", connected_at=time.time())
-                        tunnel = asyncio.create_task(Tunnel(ws, http, calls, secret).run())
+                        tunnel = asyncio.create_task(Tunnel(ws, http, calls, secret, control, mcp).run())
                         stopper = asyncio.create_task(stop.wait())
                         try:
                             done, _ = await asyncio.wait(
