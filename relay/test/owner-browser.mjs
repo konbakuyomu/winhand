@@ -5,7 +5,7 @@ import path from 'node:path';
 import {createRequire} from 'node:module';
 import {randomBytes,createHash} from 'node:crypto';
 
-export async function review({call, ORIGIN, settings, dir, device, client}) {
+export async function review({call, ORIGIN, settings, dir, device, client, grantForBrowser}) {
   const {chromium}=createRequire(import.meta.url)('playwright');
   const browser=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true});
   try {
@@ -15,9 +15,10 @@ export async function review({call, ORIGIN, settings, dir, device, client}) {
       const context=await browser.newContext({viewport,hasTouch:mobile,isMobile:mobile,
         colorScheme:mobile?'dark':'light',reducedMotion:'reduce'});
       const page=await context.newPage();
-      page.setDefaultTimeout(5500);
+      page.setDefaultTimeout(15000);
       page.on('pageerror',e=>errors.push(e.name+' '+(e.stack?.match(/winhand\.js:\d+:\d+/)?.[0]??'')));
       let mode='normal',release,ready,renameCount=0;
+      const posts=[];
       await context.route('**/*',async route=>{
         const req=route.request(),url=new URL(req.url());
         if(url.origin==='https://client.example'&&url.pathname==='/callback')
@@ -30,6 +31,10 @@ export async function review({call, ORIGIN, settings, dir, device, client}) {
         const headers=await req.allHeaders();
         for(const name of ['host','content-length','accept-encoding','connection']) delete headers[name];
         const response=await call(url.pathname+url.search,{method:req.method(),headers,body:req.postData()});
+        if(req.method()==='POST'&&['/access','/revoke'].includes(url.pathname)){
+          posts.push([url.pathname,response.status]);
+          if(mode==='lost-access')return route.abort();
+        }
         if(url.pathname==='/authorize'&&req.method()==='POST'){
           assert.equal(response.status,302,'consent refusal (origin matches: '+(headers.origin===ORIGIN)+')');
           const target=new URL(response.headers.get('location'));
@@ -129,6 +134,39 @@ export async function review({call, ORIGIN, settings, dir, device, client}) {
       await beta.getByText('已保存但未收到回应').waitFor();
       await click(page.getByRole('link',{name:'客户端',exact:true}));
       await page.getByRole('heading',{name:'客户端授权'}).waitFor();
+      // Start on the exact same path and fragment as the POST's destination.
+      // A fragment-only navigation leaves a disabled form with an obsolete revision.
+      const id=await grantForBrowser();
+      await page.goto(ORIGIN+'/manage#clients');
+      const loginRow=page.locator('details').filter({has:page.locator('p>code').filter({hasText:id})});
+      const scope=loginRow.locator('select[name="access:beta"]');
+      const expand=async()=>{
+        await page.getByRole('heading',{name:'客户端授权'}).waitFor();
+        await click(loginRow.locator('summary').first());
+        await scope.waitFor();
+      };
+      await expand();
+      assert.equal(await scope.inputValue(),'none');
+      await scope.selectOption('read');
+      await click(button('确认保存范围',loginRow));
+      await scope.waitFor({state:'hidden',timeout:5000});
+      await expand();
+      assert.equal(await scope.inputValue(),'read');
+      mode='lost-access';
+      await scope.selectOption('none');
+      await click(button('确认保存范围',loginRow));
+      await verify.waitFor();
+      mode='normal';
+      await click(verify);
+      await scope.waitFor({state:'hidden',timeout:5000});
+      await expand();
+      assert.equal(await scope.inputValue(),'none');
+      await click(button('确认撤销本次登录',loginRow));
+      await loginRow.waitFor({state:'detached',timeout:5000});
+      await page.getByRole('heading',{name:'客户端授权'}).waitFor();
+      assert.equal(new URL(page.url()).hash,'#clients');
+      assert.deepEqual(posts,[['/access',303],['/access',303],['/revoke',303]]);
+      console.log('PASS browser scope save, lost reply recheck and revoke without repeating a POST');
       await click(page.getByRole('link',{name:'安全',exact:true}));
       await click(button('退出网页'));
       await button('登录管理中心').waitFor();

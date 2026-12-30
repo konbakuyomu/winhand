@@ -265,7 +265,14 @@ try {
   console.log('PASS owner login, scope, escaped labels, logout, revoked cookie and unchanged client');
   const nextOwner = await login();
   await pairingCases(nextOwner);
-  if (process.env.WINHAND_BROWSER_TEST) await (await import('./owner-browser.mjs')).review({call,ORIGIN,settings,dir,device,client});
+  if (process.env.WINHAND_BROWSER_TEST) await (await import('./owner-browser.mjs')).review({
+    call,ORIGIN,settings,dir,device,client,
+    async grantForBrowser() {
+      const testClient=await register();
+      await signIn(testClient,ORIGIN+'/fleet/mcp',nextOwner,{'access:alpha':'read'});
+      return testClient.client_id;
+    },
+  });
   if (process.env.WINHAND_TEST_AGENT_PYTHON) await (await import('./fleet-runtime.mjs')).verifyFleet({
     call,ORIGIN,settings,dir,device,owner:nextOwner,signIn,formPost,rpc,register,pairOne,
   });

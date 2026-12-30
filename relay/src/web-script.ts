@@ -1,6 +1,17 @@
 export const script = `
 const $ = (s,root=document)=>root.querySelector(s);
 const $$ = s=>Array.from(document.querySelectorAll(s));
+// Navigating to /manage#clients from the same document only changes the
+// fragment. Fetch the new grant revisions and membership before editing again.
+function reviewManagement(destination){
+ const target=new URL(destination,location.href);
+ if(target.pathname!==location.pathname||target.search!==location.search){
+  location.replace(target);
+  return;
+ }
+ history.replaceState(null,'',target);
+ location.reload();
+}
 // Keep safe input and focus in place on a known refusal. A lost response
 // does not tell us whether a write ran. Always re-read before another try.
 document.addEventListener('submit',async event=>{
@@ -25,7 +36,7 @@ document.addEventListener('submit',async event=>{
  try{
   const response=await fetch(path,{method:'POST',body,redirect:'manual',cache:'no-store',signal:AbortSignal.timeout(15000)});
   if(response.ok||response.type==='opaqueredirect'){
-   location.replace(destination);
+   reviewManagement(destination);
    return;
   }
   const html=response.headers.get('content-type')?.includes('text/html');
@@ -40,6 +51,11 @@ document.addEventListener('submit',async event=>{
  }catch{}
  submit.textContent='请先复查';
  const link=document.createElement('a');link.href=destination;link.textContent='重新核对实际状态';
+ link.onclick=event=>{
+  if(event.ctrlKey||event.metaKey||event.shiftKey||event.altKey)return;
+  event.preventDefault();
+  reviewManagement(destination);
+ };
  message.textContent=reason+' ';message.append(link);message.hidden=false;link.focus();
 });
 for(const form of $$('form[action="/access"]')){
