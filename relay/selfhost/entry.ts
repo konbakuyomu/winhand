@@ -1,5 +1,5 @@
 // Self-host boundary only. Cloudflare deployment continues to use src/index.ts.
-import worker, { Bridge } from '../src/index';
+import worker, { Bridge, upgradeProbe } from '../src/index';
 export { Bridge };
 
 export async function proxyRequest(request: Request, env: { PUBLIC_ORIGIN?: string; PROXY_TOKEN: string }): Promise<Request | Response> {
@@ -27,6 +27,15 @@ export default {
   async fetch(request: Request, env: Env & { PROXY_TOKEN: string }, ctx: ExecutionContext) {
     const normalized = await proxyRequest(request, env);
     if (normalized instanceof Response) return normalized;
+    // Caddy supplies the TCP peer and the proxy header. The installer must
+    // independently prove local access to the secret, even behind a tunnel.
+    if (new URL(normalized.url).pathname === '/_upgrade-health') {
+      const local = normalized.headers.get('cf-connecting-ip') === '127.0.0.1';
+      const provided = normalized.headers.get('x-winhand-upgrade') ?? '';
+      const digest = (value: string) => crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+      return local && crypto.subtle.timingSafeEqual(await digest(provided), await digest(env.PROXY_TOKEN))
+        ? upgradeProbe(env) : new Response('not found', {status: 404});
+    }
     return worker.fetch(normalized, env, ctx);
   },
 };

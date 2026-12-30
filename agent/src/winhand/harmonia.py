@@ -1,43 +1,25 @@
-"""Keys and tokens that Harmonia (https://github.com/harmonia-vault/harmonia) syncs to this machine.
-
-The owner keeps API keys in the Harmonia app on their phone; Harmonia syncs them, end-to-end
-encrypted, to the machines they approve, and `harmonia exec -- <program>` hands them to one
-program. winhand only drives its command line, and adds what an AI on the other side of the
-relay needs:
-
-- every value Harmonia gives this machine is masked in results, labelled with the variable's
-  name («redacted:harmonia:CLOUDFLARE_API_TOKEN»), values added on the phone later included;
-- its data folder (the device keys that decrypt everything, local values) is off limits to the
-  AI, and the commands that print values or change the setup ask the person first (guard.py);
-- secret_prompt can store a new key straight into one of its environments (secret_store.py).
-
-winhand reads the values with `harmonia export`, in this process: they never leave it.
-"""
+"""Harmonia metadata is local. Only an explicit, named request can ask for a value."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 from . import winenv
 
 IS_WINDOWS = sys.platform == "win32"
-EXPORT_TIMEOUT_S = 15.0  # one environment: harmonia syncs first (3 s at most), then decrypts
-REFRESH_BUDGET_S = 30.0  # all of them; past that the values read so far are used
+APPROVAL_TIMEOUT_S = 180.0
 SET_TIMEOUT_S = 60.0
-# the files whose change means the values may have changed: the synced cache and the local values
-_WATCHED = ("cache.json", "overrides.json")
 
 
 class HarmoniaError(RuntimeError):
-    pass
+    """Only fixed, public diagnostics. CLI stdout and stderr may both contain secrets."""
 
 
 def data_dir() -> Path:
@@ -45,7 +27,6 @@ def data_dir() -> Path:
 
 
 def executable() -> str | None:
-    """The harmonia command line, on PATH or where its installer puts it."""
     found = shutil.which("harmonia")
     if found:
         return found
@@ -57,42 +38,99 @@ def executable() -> str | None:
     return str(candidate) if candidate is not None and candidate.is_file() else None
 
 
-def _read_json(name: str) -> dict:
-    try:
-        data = json.loads((data_dir() / name).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def paired() -> bool:
-    """Whether this machine is connected to a Harmonia account (the person approved it)."""
-    return bool(_read_json("config.json").get("deviceId"))
-
-
 def present() -> bool:
     return executable() is not None or data_dir().is_dir()
 
 
-def environments() -> list[dict]:
-    """The environments this machine may use, from Harmonia's cache: names and ids are not secret
-    (its server sees them too); the values in the cache are encrypted."""
-    out = []
-    for env in _read_json("cache.json").get("environments") or []:
-        if isinstance(env, dict) and env.get("id"):
-            out.append(
-                {"id": str(env["id"]), "name": str(env.get("name") or ""), "active": bool(env.get("active"))}
+def _metadata(name: str) -> dict:
+    try:
+        raw = json.loads((data_dir() / name).read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        raise HarmoniaError("cannot parse Harmonia " + name) from None
+    if not isinstance(raw, dict):
+        raise HarmoniaError("invalid Harmonia " + name)
+    return raw
+
+
+def paired() -> bool:
+    return bool(_metadata("config.json").get("deviceId"))
+
+
+def _catalog() -> tuple[str, list[dict]]:
+    cache = _metadata("cache.json")
+    key = "vaults" if "vaults" in cache else "environments"
+    rows = cache.get(key)
+    if not isinstance(rows, list) or any(
+        not isinstance(row, dict)
+        or not isinstance(row.get("id"), str)
+        or not row["id"]
+        or not isinstance(row.get("name", ""), str)
+        for row in rows
+    ):
+        raise HarmoniaError("missing or unrecognized Harmonia cache.json")
+    return key, [{"id": row["id"], "name": row.get("name") or row["id"]} for row in rows]
+
+
+def diagnostic() -> dict:
+    """Reading this never starts the CLI, syncs a vault or asks for phone approval."""
+    info = {
+        "installed": executable() is not None,
+        "connected": False,
+        "environments": [],
+        "status": "not_installed",
+        "protection": "unavailable",
+    }
+    if not info["installed"]:
+        return info
+    try:
+        if not paired():
+            info["status"] = "not_paired"
+            return info
+        info["connected"] = True
+        kind, rows = _catalog()
+    except HarmoniaError as exc:
+        info.update(status="invalid_cache", masking_problem=str(exc))
+        return info
+    names = [r["name"] for r in rows]
+    info.update(environments=names, interface=kind)
+    if kind == "vaults":
+        info["vaults"] = names
+    if not names:
+        info["status"] = "empty"
+    elif kind == "environments":
+        info.update(
+            status="legacy",
+            masking_problem="Legacy --env has no verified per-variable selector. "
+            "Upgrade Harmonia to the --vault interface before requesting values.",
+        )
+    else:
+        from . import config, redact
+
+        if not redact.harmonia_on(config.load().redact):
+            info.update(status="disabled", masking_problem="Harmonia masking is disabled in [redact]")
+        else:
+            info.update(
+                status="available",
+                protection="on_request",
+                use="run or job_start with harmonia=['Vault/NAME'] (CLI --vault Vault:NAME). "
+                "Only requested values are masked for that program. No vault-wide masking. "
+                "Use secret_prompt(message, harmonia='Vault/NAME') to store one.",
             )
-    return out
+    return info
+
+
+def summary() -> dict | None:
+    return diagnostic() if present() else None
 
 
 def _cli(
-    args: list[str], stdin: str | None = None, timeout: float = EXPORT_TIMEOUT_S
+    args: list[str], stdin: str | None = None, timeout: float = APPROVAL_TIMEOUT_S
 ) -> tuple[int, str, str]:
-    """Run the harmonia command line; (exit code, stdout, stderr). Its output is UTF-8."""
     exe = executable()
     if exe is None:
-        raise HarmoniaError("harmonia is not installed on this machine")
+        raise HarmoniaError("Harmonia is not installed")
     kwargs: dict = {"creationflags": subprocess.CREATE_NO_WINDOW} if IS_WINDOWS else {}
     try:
         done = subprocess.run(
@@ -103,189 +141,111 @@ def _cli(
             env=winenv.build_env(),
             **kwargs,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise HarmoniaError(f"harmonia {args[0]} did not finish within {timeout:.0f} s") from exc
-    except OSError as exc:
-        raise HarmoniaError(f"cannot run harmonia: {exc}") from exc
-
-    def text(raw: bytes | None) -> str:
-        return (raw or b"").decode("utf-8", errors="replace").strip()
-
-    return done.returncode, text(done.stdout), text(done.stderr)
+        return done.returncode, done.stdout.decode("utf-8-sig"), done.stderr.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        raise HarmoniaError("Harmonia approval timed out") from None
+    except (OSError, UnicodeError):
+        raise HarmoniaError("Harmonia CLI unavailable or invalid output") from None
 
 
-# ------------------------------------------------------------------ the values, for masking
+def selectors(request: list[str]) -> dict[str, str]:
+    """Only one exact vault and variable per item. No whole-vault or wildcard syntax."""
+    result = {}
+    if not request or len(request) > 64:
+        raise HarmoniaError("request 1 to 64 Harmonia Vault/NAME entries")
+    for item in request:
+        vault, _, name = item.rpartition("/")
+        if (
+            not re.fullmatch(r"[^,/:\\\x00-\x1f]+", vault)
+            or vault.startswith("-")
+            or vault != vault.strip()
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", name)
+        ):
+            raise HarmoniaError("Harmonia requires Vault/NAME for each variable")
+        if name.upper() in {n.upper() for n in result}:
+            raise HarmoniaError("duplicate Harmonia variable name")
+        result[name] = vault
+    return result
+
+
+def _failure(reason: str) -> HarmoniaError:
+    if re.search(r"超时|过期|timed?\s*out|timeout", reason, re.I):
+        return HarmoniaError("Harmonia approval timed out")
+    if re.search(r"拒绝|驳回|取消|拒批|denied|rejected|declined|cancel", reason, re.I):
+        return HarmoniaError("Harmonia approval denied")
+    if re.search(r"变量(?!库)|variable|missing key", reason, re.I):
+        return HarmoniaError("Harmonia variable missing or inaccessible")
+    return HarmoniaError("Harmonia vault unavailable")
+
+
+def acquire(request: list[str]) -> dict[str, str]:
+    """Used in the isolated job worker. Fail closed on unknown CLI, scope or payload."""
+    wanted = selectors(request)
+    info = diagnostic()
+    if info["status"] != "available":
+        raise HarmoniaError("Harmonia protection unavailable: " + info["status"])
+    _, rows = _catalog()
+    parts = []
+    for name, vault in wanted.items():
+        matches = [r for r in rows if r["id"] == vault] or [
+            r for r in rows if r["name"].casefold() == vault.casefold()
+        ]
+        if len(matches) != 1 or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", matches[0]["id"]):
+            raise HarmoniaError("Harmonia vault unavailable or ambiguous")
+        parts.append(matches[0]["id"] + ":" + name)
+    code, usage, err = _cli(["export", "--help"], timeout=5)
+    if code or "--vault" not in usage + err or ":" not in usage + err:
+        raise HarmoniaError("Harmonia CLI lacks verified --vault variable selection")
+    code, out, err = _cli(["export", "--vault", ",".join(parts), "--format", "json"])
+    if code:
+        raise _failure(err)
+    try:
+        data = json.loads(out)
+    except ValueError:
+        raise HarmoniaError("invalid Harmonia JSON, output withheld") from None
+    if not isinstance(data, dict) or set(data) - set(wanted):
+        raise HarmoniaError("unexpected Harmonia export scope, output withheld")
+    if set(wanted) != set(data) or not all(
+        isinstance(v, str) and v and "\x00" not in v and "\ufffd" not in v for v in data.values()
+    ):
+        raise HarmoniaError("Harmonia variable missing or invalid")
+    return data
 
 
 class _Known:
+    """Only manually entered values, held locally for subsequent redaction."""
+
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.stamp: tuple | None = None  # (mtime, size) of the watched files when last read
-        self.digest: str | None = None  # their content then
-        self.values: dict[str, set[str]] = {}  # variable name -> its values in every environment
-        self.version = 0  # goes up when the values change
-        self.error: str | None = None
+        self.values: dict[str, set[str]] = {}
+        self.version = 0
 
 
 _known = _Known()
-
-
-def _stamp() -> tuple:
-    out = []
-    for name in _WATCHED:
-        try:
-            st = (data_dir() / name).stat()
-            out.append((st.st_mtime_ns, st.st_size))
-        except OSError:
-            out.append(None)
-    return tuple(out)
-
-
-def _digest() -> str:
-    h = hashlib.sha256()
-    for name in _WATCHED:
-        try:
-            h.update((data_dir() / name).read_bytes())
-        except OSError:
-            h.update(b"-")
-        h.update(b"\0")
-    return h.hexdigest()
-
-
-def changed() -> bool:
-    """Whether Harmonia's files changed since the values were read (two stat calls)."""
-    return _stamp() != _known.stamp
-
-
-def _export_all() -> tuple[dict[str, set[str]], str | None]:
-    """Every environment's values, one `harmonia export --env <id>` each: an export of all of
-    them at once keeps only one value per name, and a name shared by a test and a production
-    environment would leave the other's value unmasked."""
-    values: dict[str, set[str]] = {}
-    problems: list[str] = []
-    deadline = time.monotonic() + REFRESH_BUDGET_S
-    for env in environments():
-        left = deadline - time.monotonic()
-        if left <= 1:
-            problems.append("ran out of time; the other environments' values are not masked yet")
-            break
-        try:
-            code, out, err = _cli(
-                ["export", "--env", env["id"], "--format", "json"], timeout=min(EXPORT_TIMEOUT_S, left)
-            )
-        except HarmoniaError as exc:
-            problems.append(f"{env['name'] or env['id']}: {exc}")
-            continue
-        if code != 0:
-            problems.append(f"{env['name'] or env['id']}: {(err or out)[-300:]}")
-            continue
-        try:
-            data = json.loads(out or "{}")
-        except ValueError:
-            problems.append(f"{env['name'] or env['id']}: harmonia export did not answer JSON")
-            continue
-        for name, value in data.items() if isinstance(data, dict) else []:
-            if isinstance(value, str) and value:
-                values.setdefault(str(name), set()).add(value)
-    return values, "; ".join(problems) or None
-
-
-def refresh(force: bool = False) -> bool:
-    """Read the values again when Harmonia's cache or local values changed; whether they changed.
-    Nothing to do (two stat calls) when its files did not change."""
-    if not force and not changed():
-        return False
-    with _known.lock:
-        stamp = _stamp()
-        if not force and stamp == _known.stamp:
-            return False  # another call read them meanwhile
-        digest = _digest()
-        if not force and digest == _known.digest:
-            _known.stamp = stamp  # rewritten by a sync, same content
-            return False
-        if executable() is None or not paired():
-            values, error = {}, None
-        else:
-            values, error = _export_all()
-        # harmonia synced while exporting and may have rewritten its cache: what was read is current
-        _known.stamp, _known.digest, _known.error = _stamp(), _digest(), error
-        if values != _known.values:
-            _known.values = values
-            _known.version += 1
-            return True
-        return False
 
 
 def version() -> int:
     return _known.version
 
 
-def last_error() -> str | None:
-    return _known.error
-
-
 def masks(min_length: int = 6) -> dict[str, list[str]]:
-    """Values to mask, by label: {"harmonia:CLOUDFLARE_API_TOKEN": [...]} (no Harmonia: empty)."""
-    known = _known.values  # replaced whole, never changed in place: safe to read while it is renewed
-    return {
-        f"harmonia:{name}": sorted(v for v in values if len(v) >= min_length)
-        for name, values in known.items()
-        if any(len(v) >= min_length for v in values)
-    }
-
-
-def remember(name: str, value: str) -> None:
-    """A value just stored through secret_prompt: masked before the next refresh reads it back."""
     with _known.lock:
-        values = {k: set(v) for k, v in _known.values.items()}
-        values.setdefault(name, set()).add(value)
-        _known.values = values
-        _known.version += 1
-
-
-# ------------------------------------------------------------------ storing a new key
+        return {f"harmonia:{k}": [v for v in vs if len(v) >= min_length] for k, vs in _known.values.items()}
 
 
 def store(env: str, name: str, value: str) -> dict:
-    """Write a variable into one of the machine's Harmonia environments (it then syncs to every
-    machine allowed to use that environment). Needs read-write access to it."""
-    if executable() is None:
-        raise HarmoniaError(
-            "Harmonia is not installed on this machine: ask the person to install it "
-            "(https://github.com/harmonia-vault/harmonia) or store the key with save_to / credential"
-        )
-    if not paired():
-        raise HarmoniaError(
-            "this machine is not connected to a Harmonia account yet: the person connects it with "
-            "`harmonia login <server>` and approves it on their phone"
-        )
-    if "\n" in value or "\r" in value:
-        raise HarmoniaError("Harmonia stores one line per variable; this value has several")
-    remember(name, value)
+    """secret_prompt writes via stdin. Never forward the CLI response or export the vault."""
+    if not executable() or not paired():
+        raise HarmoniaError("Harmonia is not installed and paired on this machine")
+    if "\n" in value or "\r" in value or env.startswith("-") or not name:
+        raise HarmoniaError("Harmonia needs one variable and a single-line value")
+    with _known.lock:
+        _known.values.setdefault(name, set()).add(value)
+        _known.version += 1
     code, out, err = _cli(["var", "set", env, name], stdin=value + "\n", timeout=SET_TIMEOUT_S)
-    if code != 0:
-        raise HarmoniaError(f"harmonia var set failed: {(err or out)[-400:]}")
+    if code:
+        raise _failure(err)
     result: dict = {"saved": True, "harmonia": f"{env}/{name}", "chars": len(value)}
-    notes = [line.strip() for line in (out + "\n" + err).splitlines() if line.strip().startswith("注意")]
-    if notes:  # not enabled here, shadowed by an environment in front of it, a local override
-        result["notes"] = notes
-    refresh(force=True)
+    if "没有启用" in out + err:
+        result["notes"] = ["该变量库在这台电脑上没有启用。"]
     return result
-
-
-def summary() -> dict | None:
-    """For context(): what an AI needs to use the keys here, or None without Harmonia."""
-    if not present():
-        return None
-    out: dict = {
-        "installed": executable() is not None,
-        "connected": paired(),
-        "environments": [e["name"] or e["id"] for e in environments()],
-        "use": "run(command='harmonia', args=['exec', '--env', '<environment>', '--', <program and its "
-        "arguments>]) gives that program the keys; you never see them (they are masked in results). "
-        "A new key: secret_prompt(message, harmonia='<environment>/<NAME>'). `harmonia skill` has "
-        "Harmonia's own guide.",
-    }
-    if _known.error:
-        out["masking_problem"] = _known.error
-    return out

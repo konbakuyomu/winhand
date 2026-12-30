@@ -77,35 +77,35 @@ def _printing(*values):
     return {"command": sys.executable, "args": ["-c", f"print({list(values)!r})"]}
 
 
-async def test_every_value_harmonia_gives_this_machine_is_masked(fake):
-    async with Client(build_server(Config())) as client:
-        out = (await client.call_tool("run", _printing(CF, TEST_SHARED, PROD_SHARED))).structured_content
-    text = json.dumps(out, ensure_ascii=False)
-    assert CF not in text and TEST_SHARED not in text and PROD_SHARED not in text, text
-    # labelled with the variable's name; a name shared by two environments: both values masked
-    assert (
-        "«redacted:harmonia:CLOUDFLARE_API_TOKEN»" in text and text.count("«redacted:harmonia:SHARED»") == 2
-    )
-    exports = [c for c in fake.calls if c[0] == "export"]
-    assert sorted(c[2] for c in exports) == ["id-Prod", "id-Test"]  # one export per environment
-    assert (
-        harmonia.masks()["harmonia:CLOUDFLARE_API_TOKEN"] == [CF] and "harmonia:FLAG" not in harmonia.masks()
-    )
+async def test_metadata_never_exports_legacy_vaults(fake):
+    async with Client(build_server(Config(context={"skills": []}))) as client:
+        await client.list_tools()
+        for _ in range(2):
+            fake.sync()
+            out = (await client.call_tool("context", {})).structured_content
+            assert out["harmonia"]["status"] == "legacy"
+            assert "--env" in (await client.call_tool("help", {})).data
+            assert "ok" in (await client.call_tool("run", _printing("ok"))).structured_content["stdout"]
+        with pytest.raises(harmonia.HarmoniaError, match="legacy"):
+            harmonia.acquire(["Test/SHARED"])
+    assert fake.calls == []
 
 
-async def test_a_key_added_on_the_phone_is_masked_in_the_next_result(fake):
-    async with Client(build_server(Config())) as client:
-        await client.call_tool("run", _printing("warm up"))
-        reads = len(fake.calls)
-        # a sync that changed nothing rewrites the cache with the same content: nothing is read again
-        fake.sync()
-        await client.call_tool("run", _printing("again"))
-        assert len(fake.calls) == reads
-        # the phone adds a key; `harmonia exec` syncs it here, and the very result showing it is masked
-        fake.envs["Prod"]["GITHUB_TOKEN"] = "gh-new-token-987654321"
-        fake.sync()
-        out = (await client.call_tool("run", _printing("gh-new-token-987654321"))).structured_content
-    assert "gh-new-token-987654321" not in json.dumps(out) and "harmonia:GITHUB_TOKEN" in json.dumps(out)
+def test_vault_metadata_and_errors_have_distinct_states(fake):
+    path = fake.home / "cache.json"
+    for cache, status in [
+        ('{"vaults":[]}', "empty"),
+        ("not json", "invalid_cache"),
+        ("{}", "invalid_cache"),
+        ('{"vaults":[{}]}', "invalid_cache"),
+        ('{"vaults":[{"name":"Test","id":"one"}]}', "available"),
+    ]:
+        path.write_text(cache, encoding="utf8")
+        info = harmonia.diagnostic()
+        assert info["status"] == status
+        if status == "available":
+            assert info["protection"] == "on_request" and "--vault" in info["use"]
+    assert fake.calls == []
 
 
 async def test_without_a_connected_harmonia_nothing_is_read(fake, monkeypatch):
@@ -135,13 +135,19 @@ def test_harmonias_files_are_off_limits(fake):
         verdict = guard.judge([action])
         assert verdict.decision == "deny", action
         assert all(rule.file == guard.BUILTIN for rule, _ in verdict.deny)
-    # printing keys or changing the setup: the person decides
-    for line in ("harmonia export --all --format dotenv", "harmonia var list --show", "harmonia var rm Prod SHARED",
-                 r"C:\Users\me\AppData\Local\Programs\Harmonia\harmonia.exe logout --yes"):  # fmt: skip
+    for line in (
+        "harmonia export --all --format dotenv",
+        "harmonia var list --show",
+        "harmonia exec --env Prod -- npx wrangler deploy",
+        "harmonia exec --vault Prod -- cmd",
+    ):
+        assert guard.judge([Action("command", "run", text=line)]).decision == "deny", line
+    for line in (
+        "harmonia var rm Prod SHARED",
+        r"C:\Users\me\AppData\Local\Programs\Harmonia\harmonia.exe logout --yes",
+    ):
         assert guard.judge([Action("command", "run", text=line)]).decision == "ask", line
-    # using the keys is what Harmonia is for
-    for line in ("harmonia exec --env Prod -- npx wrangler deploy", "harmonia status", "harmonia env list",
-                 "harmonia var list", "harmonia skill"):  # fmt: skip
+    for line in ("harmonia status", "harmonia env list", "harmonia var list", "harmonia skill"):
         assert guard.judge([Action("command", "run", text=line)]).decision is None, line
     # storing a key through secret_prompt is judged as the command winhand runs for it
     (stored,) = describe("secret_prompt", {"message": "x", "harmonia": "Prod/CLOUDFLARE_API_TOKEN"})
@@ -194,7 +200,7 @@ async def test_context_tells_the_ai_how_to_use_the_keys_unseen(fake, tmp_path):
     out = workspace.context(Config(context={"skills": []}), str(tmp_path))
     keys = out["harmonia"]
     assert keys["connected"] is True and sorted(keys["environments"]) == ["Prod", "Test"]
-    assert "'exec', '--env'" in keys["use"] and "secret_prompt" in keys["use"]
+    assert keys["status"] == "legacy" and "--env" in keys["masking_problem"]
     assert any(r["file"] == guard.BUILTIN for r in out["guards"]["rules"])
 
 

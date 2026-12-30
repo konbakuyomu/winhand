@@ -37,18 +37,18 @@ def _echo(name):
 async def test_a_token_is_typed_once_and_programs_get_it(client, winhand_home):
     saved = (
         await client.call_tool(
-            "secret_prompt", {"message": "Cloudflare API token", "key": "CLOUDFLARE_API_TOKEN"}
+            "secret_prompt", {"message": "Cloudflare API token", "key": "WH_FAKE_STORE_TOKEN"}
         )
     ).structured_content
     assert saved["saved"] is True and saved["path"].endswith("secrets.env") and TOKEN not in json.dumps(saved)
-    assert (winhand_home / "secrets.env").read_text(encoding="utf-8") == f"CLOUDFLARE_API_TOKEN={TOKEN}\n"
+    assert (winhand_home / "secrets.env").read_text(encoding="utf-8") == f"WH_FAKE_STORE_TOKEN={TOKEN}\n"
     ran = (
-        await client.call_tool("run", {**_echo("CLOUDFLARE_API_TOKEN"), "secrets": ["CLOUDFLARE_API_TOKEN"]})
+        await client.call_tool("run", {**_echo("WH_FAKE_STORE_TOKEN"), "secrets": ["WH_FAKE_STORE_TOKEN"]})
     ).structured_content
     # the program had it (23 characters); what it printed of it is masked
     assert ran["stdout"].startswith(f"{len(TOKEN)} «redacted:") and TOKEN not in json.dumps(ran)
     # without secrets=[...] a program does not get it
-    plain = (await client.call_tool("run", _echo("CLOUDFLARE_API_TOKEN"))).structured_content
+    plain = (await client.call_tool("run", _echo("WH_FAKE_STORE_TOKEN"))).structured_content
     assert plain["stdout"].strip() == "0"
 
 

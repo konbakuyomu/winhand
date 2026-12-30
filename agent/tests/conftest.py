@@ -20,10 +20,34 @@ def winhand_home(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def _no_agent_config_of_this_machine(tmp_path, monkeypatch):
     """context() must not read the Codex and Claude Code settings of the machine running the tests."""
-    from winhand import workspace
+    from winhand import guard, workspace
 
-    for var in ("CODEX_HOME", "CLAUDE_CONFIG_DIR"):
+    # pytest's default temp root on Windows is often inside a user profile with its own guards.
+    load = guard.load
+
+    def test_rules(path, base=None):
+        if base and Path(base) in tmp_path.parents:
+            return None
+        return load(path, base)
+
+    monkeypatch.setattr(guard, "load", test_rules)
+
+    # Without overrides both hosts still load plugins from the user's real home.
+    for var in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(var, str(tmp_path))
+    for var in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR"):
         monkeypatch.delenv(var, raising=False)
+    # Pytest's temporary directory can itself be below a real profile with .claude/CLAUDE.md.
+    levels = workspace._levels
+    monkeypatch.setattr(
+        workspace,
+        "_levels",
+        lambda start: (
+            [d for d in levels(start) if Path(d) not in tmp_path.parents]
+            if Path(start).is_relative_to(tmp_path)
+            else levels(start)
+        ),
+    )
     monkeypatch.setattr(workspace, "managed_claude_md", lambda: str(tmp_path / "no-managed" / "CLAUDE.md"))
 
 

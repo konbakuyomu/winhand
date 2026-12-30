@@ -426,14 +426,15 @@ BUILTIN = "winhand (built in)"
 _PROGRAM = r"\bharmonia(?:\.exe)?[\"']?\s+"
 _HARMONIA_FILES = r"\.harmonia[\\/]"  # the folder by its usual name, wherever the line puts it
 _HARMONIA_MANAGER = re.compile(rf"(?i){_PROGRAM}manager\b")
+_HARMONIA_VALUES = re.compile(rf"(?i){_PROGRAM}(?:exec\b|export\b|var\s+list\b[^\n;&|]*--show\b)")
 _HARMONIA_ASK = re.compile(
-    rf"(?i){_PROGRAM}(?:export\b|var\s+list\b[^\n;&|]*--show\b|var\s+rm\b|logout\b|uninstall\b"
+    rf"(?i){_PROGRAM}(?:var\s+rm\b|logout\b|uninstall\b"
     r"|shell\s+(?:uninstall|system-vars)\b|service\s+uninstall\b|update\s+(?:channel|auto)\b"
     r"|env\s+(?:activate|deactivate|order)\b)"
 )
 _KEYS_REASON = (
     "Harmonia 的数据目录：设备密钥能解开同步到这台电脑的全部密钥，只给 harmonia 命令行用。"
-    "需要密钥的程序用 harmonia exec 运行"
+    "通过 run 或 job_start 的 harmonia=['变量库/变量名'] 按需请求，不能直接运行 harmonia exec 或导出明文"
 )
 _STORE_REASON = (
     "这台电脑的密钥库（secret_prompt 存的密钥）：程序用 run(secrets=[名字]) 拿到它们，"
@@ -481,8 +482,10 @@ def builtin_file() -> RuleFile:
                 Rule(BUILTIN, 3, ("command", "input"), "deny",
                      "harmonia manager 能管理整个账号，只能由本人在自己的终端和浏览器里操作",
                      match=_HARMONIA_MANAGER, blind=False),
+                Rule(BUILTIN, 8, ("command", "input"), "deny", _KEYS_REASON,
+                     match=_HARMONIA_VALUES, blind=False),
                 Rule(BUILTIN, 4, ("command", "input"), "ask",
-                     "这条 harmonia 命令会以明文输出密钥，或者删除变量、改变 Harmonia 的设置",
+                     "这条 harmonia 命令会删除变量或改变 Harmonia 的设置",
                      match=_HARMONIA_ASK, blind=False),
                 Rule(BUILTIN, 7, ("read", "write", "edit", "delete", "move"), "deny",
                      "登录信息（令牌、密钥、浏览器资料）不交给模型",

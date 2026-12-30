@@ -24,6 +24,12 @@ ssh_hosts = true                   # every HostName in ~/.ssh/config (and its In
 files = ['%LOCALAPPDATA%\\vps-fleet\\secrets\\*.env']   # values of KEY=VALUE lines
 ipv4 = false                       # every IPv4 address except loopback
 
+[tools]
+mode = 'compact'                   # optional: high-use tools, help(tool) and call; default 'full'
+
+[gateway]
+enabled = false                    # new install; configs already containing services stay enabled
+
 [context]                          # what context() reads (see workspace.py); all optional
 formats = ['codex', 'claude-code'] # whose way of reading rules to follow
 rules = ['D:\\notes\\agents.md']    # replaces the formats' global rule files ([] = none)
@@ -193,12 +199,23 @@ class Config:
     context: dict = field(default_factory=dict)
     # [hooks]: which Codex / Claude Code hooks run before winhand acts, and how long they may take
     hooks: dict = field(default_factory=dict)
+    tool_mode: str = "full"
+    gateway_enabled: bool | None = None  # no explicit choice in an old file
+
+    @property
+    def gateway_on(self) -> bool:
+        return bool(self.servers) if self.gateway_enabled is None else self.gateway_enabled
+
+    @property
+    def offered_servers(self) -> list[ServerEntry]:
+        """The runtime sees no services when off. Keep their settings for editing and masking."""
+        return self.servers if self.gateway_on else []
 
 
 def load(path: Path | None = None) -> Config:
     path = path or config_path()
     if not path.exists():
-        return Config()
+        return Config(gateway_enabled=False)
     with open(path, "rb") as fh:
         raw = tomllib.load(fh)
     servers = [
@@ -213,8 +230,16 @@ def load(path: Path | None = None) -> Config:
     redact = raw.get("redact") if isinstance(raw.get("redact"), dict) else {}
     context = raw.get("context") if isinstance(raw.get("context"), dict) else {}
     hooks = raw.get("hooks") if isinstance(raw.get("hooks"), dict) else {}
+    mode = raw.get("tools", {}).get("mode", "full")
+    enabled = raw.get("gateway", {}).get("enabled", bool(servers))
+    if mode not in ("full", "compact"):
+        raise ValueError("[tools] mode must be 'full' or 'compact'")
+    if not isinstance(enabled, bool):
+        raise ValueError("[gateway] enabled must be true or false")
     return Config(
         servers=servers,
+        tool_mode=mode,
+        gateway_enabled=enabled,
         relay_url=relay.get("url"),
         device_token=relay.get("device_token"),
         relay_proxy=str(relay.get("proxy") or "").strip() or None,
@@ -262,6 +287,8 @@ def save(cfg: Config, path: Path | None = None) -> Path:
         if cfg.relay_proxy:
             lines.append(f"proxy = {_toml_value(cfg.relay_proxy)}")
         lines.append("")
+    lines.extend(["[tools]", f"mode = {_toml_value(cfg.tool_mode)}", ""])
+    lines.extend(["[gateway]", f"enabled = {_toml_value(cfg.gateway_on)}", ""])
     if cfg.redact:
         lines.append("[redact]")
         for key, value in cfg.redact.items():

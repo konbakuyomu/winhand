@@ -44,6 +44,10 @@ def _start_in_home() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     _force_utf8_stdio()
+    if (sys.argv[1:] if argv is None else argv) == ["_protected-worker"]:
+        from .protected import worker
+
+        return worker()
     parser = argparse.ArgumentParser(prog="winhand", description="Let an AI drive this machine over MCP.")
     parser.add_argument("--version", action="version", version=f"winhand {__version__}")
     sub = parser.add_subparsers(dest="cmd")
@@ -160,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             from .mcp_bridge import Services
 
-            asyncio.run(run_forever(url, token, proxy=proxy, services=Services(cfg.servers)))
+            asyncio.run(run_forever(url, token, proxy=proxy, services=Services(cfg.offered_servers)))
         except AlreadyRunning as exc:
             print(f"winhand: {exc}", file=sys.stderr)
             return 2
@@ -172,6 +176,7 @@ def main(argv: list[str] | None = None) -> int:
 
         cfg = config.load()
         if args.action == "list":
+            print("Third-party MCP gateway: " + ("on" if cfg.gateway_on else "off"))
             for entry in cfg.servers:
                 target = entry.url or " ".join([entry.command, *entry.args])
                 print(f"{entry.name:<20} {'on ' if entry.enabled else 'off'} {entry.kind:<5} {target}")
@@ -186,6 +191,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         from .mcp_bridge import probe
 
+        if not cfg.gateway_on:
+            parser.error("third-party MCP gateway is off; enable it in the MCP page first")
         chosen = [e for e in cfg.servers if not args.names or e.name in args.names]
         for entry in chosen:
             result = asyncio.run(probe(entry))
@@ -265,11 +272,14 @@ def main(argv: list[str] | None = None) -> int:
         print(data["note"])
         return 0
     if cmd == "doctor":
-        from . import config, proc
+        from . import config, harmonia, proc
 
         info = proc.sys_info()
         info["config"] = str(config.config_path())
-        info["local_mcp_servers"] = [s.name for s in config.load().servers]
+        cfg = config.load()
+        info["gateway_enabled"] = cfg.gateway_on
+        info["local_mcp_servers"] = [s.name for s in cfg.offered_servers if s.enabled]
+        info["harmonia"] = harmonia.diagnostic()
         if sys.platform == "win32":
             from . import uia
 

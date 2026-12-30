@@ -19,6 +19,10 @@ public sealed partial class MainWindow
     private bool _renderingMcpList;
     private bool _mcpPreviewError;
     private Grid? _mcpWorkspace;
+    private ToggleSwitch? _gatewaySwitch;
+    private TextBlock? _gatewayOff;
+    private bool _settingGateway;
+    private bool GatewayEnabled => Json.Bool(_mcp, "gateway_enabled");
     private StackPanel? _mcpEmpty;
     private readonly HashSet<string> _mcpBusy = [];
 
@@ -57,7 +61,25 @@ public sealed partial class MainWindow
         _mcpEmpty.HorizontalAlignment = HorizontalAlignment.Center;
         _mcpEmpty.VerticalAlignment = VerticalAlignment.Center;
         _mcpEmpty.Margin = new Thickness(24);
-        var root = new Grid { Children = { _mcpWorkspace, _mcpEmpty } };
+        _gatewaySwitch = CompactSwitch("启用第三方 MCP 网关", false);
+        _gatewaySwitch.IsEnabled = false;
+        _gatewaySwitch.Toggled += async (_, _) =>
+        {
+            if (_settingGateway || _gatewaySwitch.IsOn == GatewayEnabled)
+                return;
+            _gatewaySwitch.IsEnabled = false;
+            ApplyMcp(await RequestAsync("mcp_set_gateway", new Dictionary<string, object?> { ["enabled"] = _gatewaySwitch.IsOn }));
+        };
+        var gate = SettingRow("第三方 MCP 网关", "仅控制其他 MCP 服务的转发。关闭后仍可用 winhand 操作电脑。", _gatewaySwitch);
+        _gatewayOff = Text("", "CaptionTextStyle");
+        _gatewayOff.HorizontalAlignment = HorizontalAlignment.Center;
+        _gatewayOff.VerticalAlignment = VerticalAlignment.Center;
+        _gatewayOff.TextWrapping = TextWrapping.Wrap;
+        var body = new Grid { Children = { _mcpWorkspace, _mcpEmpty, _gatewayOff } };
+        var root = new Grid { RowSpacing = 12, Children = { gate, body } };
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        Grid.SetRow(body, 1);
         RenderMcp();
         return root;
     }
@@ -77,8 +99,18 @@ public sealed partial class MainWindow
         RenderMcpDetail();
         if (_mcpWorkspace is not null)
         {
-            _mcpWorkspace.Visibility = McpServers.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-            _mcpEmpty!.Visibility = McpServers.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            var on = GatewayEnabled;
+            var count = McpServers.Count;
+            _settingGateway = true;
+            _gatewaySwitch!.IsOn = on;
+            _gatewaySwitch.IsEnabled = _mcp.HasValue;
+            _settingGateway = false;
+            _gatewayOff!.Text = !_mcp.HasValue ? "正在读取设置…"
+                : count > 0 ? $"网关已关闭。已保留 {count} 项服务配置，重新启用后可用。"
+                : "网关已关闭。启用后可添加或导入服务。";
+            _gatewayOff.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
+            _mcpWorkspace.Visibility = on && count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            _mcpEmpty!.Visibility = on && count == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
     }
 

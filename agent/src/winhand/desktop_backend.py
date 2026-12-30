@@ -19,13 +19,14 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import Future
 from typing import Any
 from urllib.parse import urlparse
 
 from . import __version__, approvals, config, desktop, local_mcp, secret_store, transfer
 from .activity import ActivityHub, ToolActivity
 from .mcp_bridge import Services, probe
-from .relay_client import AlreadyRunning, Replaced, run_tunnel, single_instance
+from .relay_client import AlreadyRunning, RemoteControl, Replaced, run_tunnel, single_instance
 from .server import build_server
 from .session import SessionManager
 
@@ -70,6 +71,10 @@ class Backend:
     def __init__(self, write_line) -> None:
         self.write_line = write_line
         self.generation = str(uuid.uuid4())
+        self.include_secrets = True
+        self.control = RemoteControl(lambda data: self.emit("route", data))
+        self._prompt_lock = threading.Lock()
+        self._prompts: dict[str, Future] = {}
         self.home = config.home()
         self.hub = ActivityHub(self.home / "activity")
         self.hub.load_today()
@@ -81,7 +86,7 @@ class Backend:
         self.mcp = build_server(self.cfg, self.sessions)
         # outermost, so the timeline and audit log see results after redaction
         self.mcp.middleware.insert(0, ToolActivity(self.hub))
-        self.services = Services(self.cfg.servers, self.hub)
+        self.services = Services(self.cfg.offered_servers, self.hub)
         self.services.listeners.append(lambda _snapshot: self.emit("mcp", self.mcp_state()))
         approvals.subscribe(self._apps_changed)  # an answered approval dialog shows up at once
         secret_store.listeners.append(self._secrets_changed)  # secret_prompt adds a name: listed at once
@@ -104,7 +109,13 @@ class Backend:
         previous = self.status.get("state")
         relay = urlparse(self.cfg.relay_url).hostname if self.cfg.relay_url else None
         since = self.status.get("since") if previous == state else time.time()
-        self.status = {"state": state, "since": since, "relay": relay, **detail}
+        self.status = {
+            "state": state,
+            "since": since,
+            "relay": relay,
+            **detail,
+            "control_paused": self.control.paused,
+        }
         self.emit("status", self.status)
         if state == previous:
             return
@@ -161,6 +172,7 @@ class Backend:
                 services=self.services,
                 stop=self.tunnel_stop,
                 on_status=on_status,
+                control=self.control,
             )
         )
         self.tunnel.add_done_callback(self._on_tunnel_done)
@@ -301,12 +313,13 @@ class Backend:
             "activity": self.hub.snapshot(),
             "sessions": self.session_list(),
             "apps": self.apps_state(),
-            "secrets": secret_store.summary(),
+            **({"secrets": secret_store.summary()} if self.include_secrets else {}),
         }
 
     async def m_initialize(self, params: dict) -> dict:
         if params.get("protocol_version") != PROTOCOL_VERSION:
             raise RpcError("protocol_mismatch", f"backend speaks protocol {PROTOCOL_VERSION}")
+        self.include_secrets = params.get("include_secrets", True) is True
         if not self.status:
             if params.get("connect", True):
                 await self.start_tunnel()
@@ -318,6 +331,10 @@ class Backend:
         return self.snapshot()
 
     async def m_set_relay(self, params: dict) -> dict:
+        if params.get("only_if_unpaired") and (
+            self.cfg.relay_url or self.cfg.device_token or self._cfg_stamp != local_mcp._config_stamp()
+        ):
+            raise RpcError("already_configured", "本机已有连接或配置刚刚变更，未覆盖。请先检查设置。")
         url = (params.get("url") or "").strip()
         token = (params.get("token") or "").strip() or self.cfg.device_token
         if urlparse(url).scheme not in ("ws", "wss") or not urlparse(url).hostname:
@@ -340,6 +357,67 @@ class Backend:
     async def m_reconnect(self, params: dict) -> dict:
         await self.start_tunnel()
         return {"status": self.status}
+
+    async def m_set_control_paused(self, params: dict) -> dict:
+        if not isinstance(params.get("paused"), bool):
+            raise RpcError("invalid_pause", "请明确选择暂停或恢复控制。")
+        self.control.set_paused(params["paused"])
+        if self.control.paused:
+            self._dismiss_prompts()
+        self.status["control_paused"] = self.control.paused
+        self.emit("status", self.status)
+        return {"status": self.status}
+
+    def _approve_once(self, app: approvals.App, action: str, wait: float) -> bool:
+        # Called in the desktop operation thread. Never share an answer by exe.
+        from . import redact
+        from .relay_client import request_source
+
+        key = str(uuid.uuid4())
+        answer = Future()
+        info = {
+            "id": key,
+            "exe": app.exe,
+            "pid": app.pid,
+            "action": " ".join(action.split())[:160],
+            "warning": approvals.caution(app.exe),
+            "source": request_source.get(),
+        }
+        with self._prompt_lock:
+            if self.control.paused or self.done.is_set() or approvals.inline_prompt != self._approve_once:
+                return False
+            self._prompts[key] = answer
+        try:
+            self.emit("approval", redact.mask(info))
+            return answer.result(timeout=wait) and not self.control.paused
+        except TimeoutError:
+            return False
+        finally:
+            with self._prompt_lock:
+                self._prompts.pop(key, None)
+            self.emit("approval_end", {"id": key})
+
+    def _dismiss_prompts(self):
+        with self._prompt_lock:
+            for answer in self._prompts.values():
+                if not answer.done():
+                    answer.set_result(False)
+
+    async def m_show_workbench(self, params: dict) -> dict:
+        if params.get("visible") is True:
+            approvals.inline_prompt = self._approve_once
+        else:
+            approvals.inline_prompt = None
+            self._dismiss_prompts()
+        return {"ok": True}
+
+    async def m_answer_once(self, params: dict) -> dict:
+        with self._prompt_lock:
+            answer = self._prompts.get(str(params.get("id")))
+            if answer is None or answer.done():
+                raise RpcError("expired", "这次申请已结束，请核对当前请求。")
+            answer.set_result(params.get("allow") is True and not self.control.paused)
+        return {"ok": True}
 
     async def m_disconnect(self, params: dict) -> dict:
         await self.stop_tunnel()
@@ -387,11 +465,11 @@ class Backend:
                     "idle_stop_minutes": entry.idle_stop_minutes,
                     "call_timeout_s": entry.call_timeout_s,
                     "repair_env": entry.repair_env,
-                    "public_url": f"{base}/{entry.name}" if base else None,
+                    "public_url": f"{base}/{entry.name}" if base and self.cfg.gateway_on else None,
                     "status": status.get(entry.name, {}),
                 }
             )
-        return {"base_url": base, "servers": servers}
+        return {"base_url": base, "servers": servers, "gateway_enabled": self.cfg.gateway_on}
 
     def _entry(self, name: str) -> config.ServerEntry:
         for entry in self.cfg.servers:
@@ -399,34 +477,46 @@ class Backend:
                 return entry
         raise RpcError("not_found", f"没有名为 {name} 的 MCP 服务")
 
-    def _fresh(self) -> None:
+    def _fresh(self) -> bool:
         """Re-read config.toml when someone else changed it since (by hand, or an AI with the file
         tools): every change made here rewrites the whole file from self.cfg, which would otherwise
         put back what the file said when the app started."""
         stamp = local_mcp._config_stamp()
         if stamp != self._cfg_stamp:
             try:
-                self.cfg = config.load()
+                fresh = config.load()
             except Exception as exc:  # half-edited: keep the copy we have, say why
                 log.warning("config.toml could not be read again: %s", exc)
-                return
+                return False
+            # The running tools retain this object. Keep context and discovery in sync with the app.
+            for field in dataclasses.fields(fresh):
+                setattr(self.cfg, field.name, getattr(fresh, field.name))
             self._cfg_stamp = stamp
+            return True
+        return False
 
     async def _reload_from_disk(self) -> None:
-        before = self.cfg
-        self._fresh()
-        if self.cfg is before:
-            return
-        stale = self.services.configure(self.cfg.servers)
-        await asyncio.gather(*(s.close() for s in stale), return_exceptions=True)
-        self.emit("mcp", self.mcp_state())
+        if self._fresh():
+            await self._configure_gateway()
 
     async def _apply_servers(self) -> None:
         config.save(self.cfg)
         self._cfg_stamp = local_mcp._config_stamp()
-        stale = self.services.configure(self.cfg.servers)
+        await self._configure_gateway()
+
+    async def _configure_gateway(self) -> None:
+        stale = self.services.configure(self.cfg.offered_servers)
         await asyncio.gather(*(s.close() for s in stale), return_exceptions=True)
         self.emit("mcp", self.mcp_state())
+
+    async def m_mcp_set_gateway(self, params: dict) -> dict:
+        enabled = params.get("enabled")
+        if not isinstance(enabled, bool):
+            raise RpcError("invalid_request", "enabled 必须是布尔值")
+        self.cfg.gateway_enabled = enabled
+        await self._apply_servers()
+        self.hub.record("mcp", ("启用" if enabled else "停用") + "了第三方 MCP 网关", status="ok", summary="")
+        return self.mcp_state()
 
     async def m_mcp_list(self, params: dict) -> dict:
         known = {e.name for e in self.cfg.servers}
@@ -509,6 +599,8 @@ class Backend:
 
     async def m_mcp_test(self, params: dict) -> dict:
         entry = self._entry(str(params.get("name")))
+        if not self.cfg.gateway_on:
+            raise RpcError("gateway_disabled", "第三方 MCP 网关已关闭")
         result = await probe(entry)
         self.hub.record(
             "mcp",
@@ -600,7 +692,8 @@ class Backend:
     # ------------------------------------------------------------ secret store
 
     def _secrets_changed(self) -> None:
-        self.emit("secrets", secret_store.summary())
+        if self.include_secrets:
+            self.emit("secrets", secret_store.summary())
 
     async def m_secrets_list(self, params: dict) -> dict:
         return secret_store.summary()
@@ -670,6 +763,9 @@ class Backend:
             self.write_line({"id": rid, "error": {"code": "internal", "message": str(exc)}})
 
     async def close(self) -> None:
+        if approvals.inline_prompt == self._approve_once:
+            approvals.inline_prompt = None
+        self._dismiss_prompts()
         if local_mcp.reload_hook == self._reload_from_disk:
             local_mcp.reload_hook = None
         approvals.unsubscribe(self._apps_changed)

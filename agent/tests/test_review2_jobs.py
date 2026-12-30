@@ -199,8 +199,8 @@ async def test_kept_job_is_revived_once_and_manual_stop_prevents_revival(
     client, cleanup_jobs, tmp_path, monkeypatch
 ):
     earlier = _finished_job("earlier").name
-    monkeypatch.setattr(secret_store, "load", lambda names: {"WH_REVIEW2": "ready"})
-    code = "import os,time; print(os.environ['WH_REVIEW2'], os.getcwd(), flush=True); time.sleep(60)"
+    secret_store.put("WH_REVIEW2", "test-revive-123456")
+    code = "import os,time; print('ready',os.environ['WH_REVIEW2'], os.getcwd(), flush=True); time.sleep(60)"
     started = (
         await client.call_tool(
             "job_start",
@@ -232,7 +232,10 @@ async def test_kept_job_is_revived_once_and_manual_stop_prevents_revival(
     _, alive = psutil.wait_procs(tree, timeout=5)
     assert not alive and jobs.status(started["id"])["state"] == "vanished"
     assert original["secrets"] == ["WH_REVIEW2"] and "env" not in original
-    assert "ready" not in (old_directory / "job.json").read_text(encoding="utf-8")  # names, not values
+    assert "test-revive-123456" not in ready["output"]
+    assert "test-revive-123456" not in (old_directory / "job.json").read_text(
+        encoding="utf-8"
+    )  # names, not values
     time.sleep(1.1)  # job ids count seconds: the restart gets its own
     rows = jobs.revive_kept()
     assert rows == [{"name": "keep-worker", "from": started["id"], "id": rows[0]["id"]}]
@@ -260,6 +263,7 @@ async def test_kept_job_is_revived_once_and_manual_stop_prevents_revival(
         await client.call_tool("job_status", {"id": revived[0], "wait_s": 20, "patterns": ["ready"]})
     ).structured_content
     assert running["state"] == "running" and "ready" in running["output"]
+    assert "test-revive-123456" not in running["output"]
     assert jobs.revive_kept() == []
     stopped = (await client.call_tool("job_stop", {"id": revived[0]})).structured_content
     assert set(stopped) == STOP_KEYS and stopped["stopped"] is True

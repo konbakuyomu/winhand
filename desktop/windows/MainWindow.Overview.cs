@@ -20,7 +20,7 @@ public sealed partial class MainWindow
     {
         var page = PagePanel();
         page.Spacing = 20;
-        page.Children.Add(Text("概览", "PageTitleStyle"));
+        page.Children.Add(BuildRouteHeading());
 
         _overviewStatusDot = new Ellipse { Style = DotStyle(Tone.Neutral), Width = 10, Height = 10, VerticalAlignment = VerticalAlignment.Center };
         _overviewStatusLabel = Text("启动中", "SectionTitleStyle");
@@ -38,7 +38,7 @@ public sealed partial class MainWindow
         _reconnectButton = ActionButton("重新连接", () => _ = ReconnectAsync());
         _disconnectButton = ActionButton("断开", () => _ = DisconnectAsync());
         _disconnectButton.Style = Resource<Style>("GhostButtonStyle");
-        _overviewConfigure = ActionButton("去配置中转", () => ShowPage("relay"), accent: true);
+        _overviewConfigure = ActionButton("配对这台电脑", () => ShowPage("pair"), accent: true);
         var actions = new Grid { ColumnSpacing = 8, VerticalAlignment = VerticalAlignment.Center };
         actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -54,8 +54,8 @@ public sealed partial class MainWindow
 
         var metrics = new Grid();
         _overviewMetrics = new (TextBlock, TextBlock, Button)[3];
-        var labels = new[] { "今日工具调用", "MCP 服务", "活动会话" };
-        var targets = new[] { "activity", "mcp", "sessions" };
+        var labels = new[] { "今日工具调用", "调用失败", "活动会话" };
+        var targets = new[] { "activity", "activity", "sessions" };
         for (var i = 0; i < 3; i++)
         {
             metrics.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -82,6 +82,7 @@ public sealed partial class MainWindow
         var statusCard = Card(new StackPanel { Children = { top, Divider(), metrics } });
         statusCard.Padding = new Thickness(0);
         page.Children.Add(statusCard);
+        page.Children.Add(BuildRouteCard());
 
         var updateAction = ActionButton("查看更新", () => ShowPage("settings"));
         updateAction.Style = Resource<Style>("GhostButtonStyle");
@@ -135,7 +136,8 @@ public sealed partial class MainWindow
         _reconnectButton.Style = Resource<Style>(online ? "DefaultButtonStyle" : "AccentButtonStyle");
         Grid.SetColumn(_disconnectButton, online ? 0 : 1);
         Grid.SetColumn(_reconnectButton, online ? 1 : 0);
-        _overviewConfigure!.Content = state == "refused" ? "更新令牌" : "去配置中转";
+        _overviewConfigure!.Content = state == "refused" ? "检查配对" : "配对这台电脑";
+        RenderRoute(view);
         _overviewConfigure.Visibility = configure ? Visibility.Visible : Visibility.Collapsed;
         _overviewUpdate!.Visibility = _updater.Ready || _updater.Available ? Visibility.Visible : Visibility.Collapsed;
         _overviewUpdate.Title = _updater.Ready ? $"新版本 {_updater.LatestVersion} 已就绪" : $"发现新版本 {_updater.LatestVersion}";
@@ -148,19 +150,13 @@ public sealed partial class MainWindow
         var today = _activity.Where(a => a.Kind == "tool" && Format.Local(a.Time).Date == DateTime.Today).ToList();
         var failed = today.Count(a => a.Status == "error");
         _overviewMetrics[0].Value.Text = today.Count.ToString();
-        _overviewMetrics[0].Note.Text = failed > 0 ? $"含 {failed} 次失败" : "全部成功";
+        _overviewMetrics[0].Note.Text = today.Count == 0 ? "等待首次调用" : failed > 0 ? $"含 {failed} 次失败" : "全部成功";
         _overviewMetrics[0].Note.Style = Resource<Style>(failed > 0 ? "ErrorCopyStyle" : "CaptionTextStyle");
         _overviewMetrics[0].Note.FontSize = 12;
         Named(_overviewMetrics[0].Button, $"今日工具调用 {today.Count} 次，查看活动");
-        var servers = McpServers;
-        var running = servers.Count(s => McpState(s).Label == "运行中");
-        var errors = servers.Count(s => McpState(s).Label == "出错");
-        var serviceNotes = new List<string>();
-        if (running > 0) serviceNotes.Add($"{running} 运行中");
-        if (errors > 0) serviceNotes.Add($"{errors} 出错");
-        _overviewMetrics[1].Value.Text = servers.Count.ToString();
-        _overviewMetrics[1].Note.Text = servers.Count == 0 ? "未添加" : serviceNotes.Count > 0 ? string.Join(" · ", serviceNotes) : "全部待命";
-        Named(_overviewMetrics[1].Button, $"MCP 服务 {servers.Count} 个，查看服务");
+        _overviewMetrics[1].Value.Text = failed.ToString();
+        _overviewMetrics[1].Note.Text = failed > 0 ? "到活动查看原因" : "今天暂无失败";
+        Named(_overviewMetrics[1].Button, $"今日调用失败 {failed} 次，查看活动");
         var open = _sessions.Count(s => Json.Str(s, "state") != "exited");
         var attention = _sessions.Count(s => Json.Str(s, "state") is "needs_user" or "blocked");
         _overviewMetrics[2].Value.Text = open.ToString();
@@ -181,7 +177,7 @@ public sealed partial class MainWindow
         {
             var empty = new StackPanel { Spacing = 12, Padding = new Thickness(24), HorizontalAlignment = HorizontalAlignment.Center };
             empty.Children.Add(new FontIcon { Glyph = "\uE81C", FontSize = 24, Style = Resource<Style>("TertiaryIconStyle") });
-            var message = Text("还没有活动。Claude 调用工具后会实时出现在这里。", "CaptionTextStyle");
+            var message = Text("还没有活动。客户端调用工具后会实时出现在这里。", "CaptionTextStyle");
             message.TextAlignment = TextAlignment.Center;
             empty.Children.Add(message);
             _recentRows.Children.Add(empty);

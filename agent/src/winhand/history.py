@@ -125,7 +125,7 @@ class RecentCalls(Middleware):
                 with self._lock, contextlib.suppress(ValueError):
                     self.entries.remove(wrapper)
             return await call_next(context)
-        args = mask(preview(message.arguments or {}, 160))
+        args = preview(mask(message.arguments or {}), 160)
         if wrapper is not None:
             wrapper.update(tool=message.name, args=args, via="call")
             return await call_next(context)
@@ -151,7 +151,7 @@ class RecentCalls(Middleware):
         except BaseException as exc:
             entry.update(
                 status="error",
-                summary=f"{type(exc).__name__}: {exc}"[:240],
+                summary=mask(f"{type(exc).__name__}: {exc}")[:240],
                 duration_ms=round((time.time() - started) * 1000),
             )
             raise

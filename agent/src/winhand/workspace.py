@@ -1268,7 +1268,7 @@ def context(cfg: Config, path: str | None = None, repo: str | None = None, since
 
     out["hooks"] = mask(hooks.describe(start))
     out["local_mcp_servers"] = {
-        "names": mask([s.name for s in cfg.servers if s.enabled]),
+        "names": mask([s.name for s in cfg.offered_servers if s.enabled]),
         "note": "mcp_tools() lists their tools, mcp_call(server, tool, arguments) calls one",
     }
     from . import config as _config

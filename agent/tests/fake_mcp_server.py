@@ -10,6 +10,14 @@ from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.utilities.types import Image
 
+
+def trace(event):
+    if path := os.environ.get("WH_TEST_CALLS"):
+        with open(path, "a", encoding="utf-8") as log:
+            print(event, file=log)
+
+
+trace("start")
 print("fake server starting", file=sys.stderr, flush=True)
 
 mcp = FastMCP("fake-local", instructions="A fake server for the tests.", version="1.2.3")
@@ -22,6 +30,7 @@ PNG = base64.b64decode(
 @mcp.tool
 def echo(text: str) -> str:
     """Say it back."""
+    trace("echo")
     return f"echo: {text}"
 
 
@@ -34,6 +43,7 @@ def picture() -> Image:
 @mcp.tool
 async def slow(steps: int, ctx: Context) -> str:
     """Report progress while working."""
+    trace("slow")
     for i in range(steps):
         await ctx.report_progress(i + 1, steps)
         await asyncio.sleep(0.05)

@@ -515,6 +515,7 @@ class _Running:
         self.timed_out = False
         self.stopped = False
         self.raw = False
+        self.protected_values: tuple[str, ...] = ()
         self.temp_file: Path | None = None
         self.notes: list[str] = []
         self.command: str | None = None
@@ -558,6 +559,17 @@ class _Running:
             out, err = _decode(bytes(self.out)), _decode(bytes(self.err))
         if not self.raw:
             out, err = strip_ansi(out), strip_ansi(err)
+        if self.protected_values:
+            from .session.text import SecretFilter
+
+            def masked(value):
+                stream = SecretFilter("«redacted:winhand»")
+                for secret in self.protected_values:
+                    stream.add(secret)
+                return stream.feed(value) + (stream.finish() if self.proc.poll() is not None else "")
+
+            # Redact before cursor slicing or truncation, including a prefix split across reads.
+            out, err = masked(out), masked(err)
         return out, err
 
 
@@ -703,6 +715,7 @@ def run(
         return {"error": f"cannot start {argv[0]!r}: {exc}", "argv": argv}
     job = _Running(_next_run_id(), proc, argv, time.monotonic() + timeout_s)
     job.raw, job.temp_file, job.notes = raw, temp_file, notes
+    job.protected_values = tuple(extra_env[name] for name in secrets or [])
     job.command, job.nested_direct = command, nested_direct
     if argv and re.search(r"(?i)(pwsh|powershell)(\.exe)?$", argv[0]):
         job.script = script if script is not None else (command if args is None else None)

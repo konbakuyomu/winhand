@@ -36,7 +36,8 @@ class SecretFilter:
     This is not protection against a program deliberately encoding or transforming a secret.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, replacement: str | None = None) -> None:
+        self._replacement = replacement
         self._secrets: list[str] = []
         self._pattern: re.Pattern[str] | None = None
         self._pending = ""
@@ -102,11 +103,11 @@ class SecretFilter:
             if match.end() > cut:
                 break
             start, stop = positions[match.start()], positions[match.end() - 1] + 1
-            result.extend((text[at:start], "*" * len(match.group())))
+            result.extend((text[at:start], self._replacement or "*" * len(match.group())))
             at = stop
         result.append(text[at:raw_cut])
         # Also mask secrets inside OSC titles and other non-visible escape payloads.
-        return self._pattern.sub(lambda m: "*" * len(m.group()), "".join(result))
+        return self._pattern.sub(lambda m: self._replacement or "*" * len(m.group()), "".join(result))
 
     def finish(self) -> str:
         # An unfinished prefix must not be disclosed merely because the process exited.

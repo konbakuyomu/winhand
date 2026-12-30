@@ -34,7 +34,7 @@ let child; let runtimeError='';
 async function start(){
   child=spawn(binary,['serve',path.join(dir,'config.capnp'),'--experimental','--socket-addr=http=127.0.0.1:18787'],{stdio:['ignore','ignore','pipe'],windowsHide:true});
   child.stderr.on('data',b=>{runtimeError+=b.toString();});
-  for(let i=0;i<60;i++){if(child.exitCode!==null)throw Error('workerd exited: '+runtimeError);try{if((await call('/status.json')).status===200)return;}catch{}await new Promise(r=>setTimeout(r,100));}
+  for(let i=0;i<60;i++){if(child.exitCode!==null)throw Error('workerd exited: '+runtimeError);try{if((await call('/health')).status===200)return;}catch{}await new Promise(r=>setTimeout(r,100));}
   throw Error('runtime readiness timeout');
 }
 async function stop(){if(child && child.exitCode===null){child.kill();await once(child,'exit');}}

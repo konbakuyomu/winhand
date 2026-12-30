@@ -36,7 +36,6 @@ READ_ONLY = frozenset(
         "job_status",
         "proc_list",
         "profile_list",
-        "screenshot",
         "session_list",
         "session_read",
         "session_screen",
@@ -84,8 +83,15 @@ def hinted(tool: Tool) -> Tool:
     return tool.model_copy(update=update) if update else tool
 
 
+# Filter only the advertised list. FastMCP still resolves and checks each actual invocation.
+COMPACT = ALWAYS_LOAD | {"remote_run", "help", "call"}
+
+
 class ToolHints(Middleware):
     """Adds READ_ONLY / IDEMPOTENT / ALWAYS_LOAD to every tools/list answer."""
 
+    def __init__(self, mode: str = "full") -> None:
+        self.compact = mode == "compact"
+
     async def on_list_tools(self, context: MiddlewareContext, call_next) -> Sequence[Tool]:
-        return [hinted(tool) for tool in await call_next(context)]
+        return [hinted(t) for t in await call_next(context) if not self.compact or t.name in COMPACT]

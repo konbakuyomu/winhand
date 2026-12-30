@@ -251,6 +251,24 @@ def start(
         raise JobError(
             "an elevated job starts with the administrator's environment: secrets and env cannot reach it"
         )
+    if secrets:
+        from . import protected
+
+        return protected.start(
+            command,
+            args,
+            cwd,
+            None,
+            local=secrets,
+            timeout_s=timeout_s,
+            stdin=stdin,
+            name=name,
+            keep=keep,
+            shell=shell,
+            keep_awake=keep_awake,
+            after=after,
+            quiet_ok_s=quiet_ok_s,
+        )
     runner = _runner(shell)
     program = None
     if args is not None:

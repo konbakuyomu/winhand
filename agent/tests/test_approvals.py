@@ -61,6 +61,15 @@ def restart() -> None:
 # ------------------------------------------------------------------ the answers (A1-A4)
 
 
+def test_once_does_not_grant_the_next_request():
+    person = Person("once", "deny")
+    approvals.check(NOTEPAD, "first", person)
+    assert approvals.status(NOTEPAD.exe) == "ask"
+    with pytest.raises(NotOperable):
+        approvals.check(NOTEPAD, "second", person)
+    assert [a[1] for a in person.asked] == ["first", "second"]
+
+
 def test_until_restart_allows_without_asking_again_in_this_process():
     person = Person("session", "session")
     approvals.check(NOTEPAD, "点击 (812, 440)", person)
@@ -464,6 +473,7 @@ def test_each_kind_of_input_is_checked_against_the_right_window(monkeypatch):
 
 
 def test_nothing_is_sent_to_a_program_that_may_not_be_operated(monkeypatch):
+    monkeypatch.setattr("winhand.presence.owner_input_ago", lambda _: None)
     monkeypatch.setattr(desktop, "IS_WINDOWS", True)
     monkeypatch.setattr(desktop, "_dpi_aware", lambda: None)
     monkeypatch.setattr(desktop, "desktop_state", lambda: "ok")
@@ -862,13 +872,23 @@ def test_the_dialog_starts_on_refuse(monkeypatch, capsys):
          "action": "点击 (1, 2)", "warning": "这是浏览器"}, ensure_ascii=False,
     )  # fmt: skip
     pressing: dict = {}
-    for press, answer in ((None, "deny"), ("允许到 WinHand 重启", "session"), ("一直允许", "always")):
+    for press, answer in (
+        (None, "deny"),
+        ("仅允许这次", "once"),
+        ("允许到 WinHand 重启", "session"),
+        ("一直允许", "always"),
+    ):
         pressing["text"] = press
         widgets.clear()
         assert secret_prompt.dialog_main(payload) == 0
         assert json.loads(capsys.readouterr().out) == {"value": answer}
         buttons = [w for w in widgets if "command" in w.options]
-        assert [b.options["text"] for b in buttons] == ["拒绝", "允许到 WinHand 重启", "一直允许"]
+        assert [b.options["text"] for b in buttons] == [
+            "拒绝",
+            "仅允许这次",
+            "允许到 WinHand 重启",
+            "一直允许",
+        ]
         assert buttons[0].focused and not any(b.focused for b in buttons[1:])
         text = " ".join(str(w.options.get("text", "")) for w in widgets)
         assert "Microsoft Edge（msedge.exe）" in text and "点击 (1, 2)" in text and "这是浏览器" in text

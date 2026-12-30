@@ -32,6 +32,7 @@ export type ResponseEnd = { type: "end"; id: string };
 export type ResponseError = { type: "error"; id: string; message: string };
 export type Hello = {
   type: "hello";
+  scoped?: number;
   version: string;
   hostname: string;
   platform: string;
@@ -39,7 +40,7 @@ export type Hello = {
   pending?: string[];
 };
 
-export type AgentFrame = ResponseHead | ResponseBody | ResponseEnd | ResponseError | Hello;
+export type AgentFrame = ResponseHead | ResponseBody | ResponseEnd | ResponseError | Hello | {type:"control";paused:boolean};
 export type RelayFrame = RequestHead | RequestBody | RequestEnd | Cancel | Welcome | Resume | Ack;
 
 export function toBase64(bytes: Uint8Array): string {
@@ -83,7 +84,7 @@ const DROP_RESPONSE = new Set(["connection", "keep-alive", "transfer-encoding", 
 export function forwardableRequestHeaders(headers: Headers): [string, string][] {
   const out: [string, string][] = [];
   headers.forEach((value, key) => {
-    if (!DROP_REQUEST.has(key.toLowerCase())) out.push([key, value]);
+    if (!DROP_REQUEST.has(key.toLowerCase()) && !key.toLowerCase().startsWith("x-winhand-")) out.push([key, value]);
   });
   return out;
 }

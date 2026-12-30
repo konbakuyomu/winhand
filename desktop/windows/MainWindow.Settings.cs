@@ -129,6 +129,9 @@ public sealed partial class MainWindow
         var heading = Text("设置", "PageTitleStyle");
         heading.Margin = new Thickness(0, 0, 0, -4);
         page.Children.Add(heading);
+        page.Children.Add(LocalSettingsGroup("连接",
+            SettingRow("添加这台电脑", "用浏览器确认，或在另一台设备上扫码。", ActionButton("打开配对向导", () => ShowPage("pair"))),
+            SettingRow("中转与诊断", "查看连接状态，检查地址和代理。", ActionButton("检查连接", () => ShowPage("relay")))));
 
         _autostart = CompactSwitch("登录 Windows 后自动启动", Autostart.IsEnabled);
         _autostart.Toggled += (_, _) =>
@@ -156,6 +159,14 @@ public sealed partial class MainWindow
 
         page.Children.Add(LocalSettingsGroup("软件更新", BuildUpdateCard()));
 
+        var advanced = new Expander
+        {
+            Header = "高级设置", HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Content = SettingRow("第三方 MCP 网关", "按需开启和管理其他服务。关闭后保留配置，WinHand 主服务继续可用。",
+                ActionButton("网关设置", () => ShowPage("mcp")))
+        };
+        page.Children.Add(advanced);
         _configPath = Text("", "MonoDataStyle");
         _logsPath = Text("", "MonoDataStyle");
         _activityPath = Text("", "MonoDataStyle");
@@ -171,7 +182,14 @@ public sealed partial class MainWindow
             row.Padding = new Thickness(16, 10, 16, 10);
             data.Children.Add(row);
         }
-        page.Children.Add(LocalSettingsGroup("本机数据", new ContentControl { Style = Resource<Style>("SettingsRowCardStyle"), Padding = new Thickness(0), Content = data }));
+        page.Children.Add(LocalSettingsGroup("本机数据", new ContentControl { Style = Resource<Style>("SettingsRowCardStyle"), Padding = new Thickness(0), Content = data },
+            SettingRow("只读共享目录", "只放希望授权客户端按文件名读取的小型 UTF-8 文本。首次打开会创建 shared-readonly。",
+                ActionButton("打开目录", () =>
+                {
+                    if (Json.Str(_paths, "home") is not { Length: > 0 } home) return;
+                    try { OpenPath(Directory.CreateDirectory(System.IO.Path.Combine(home, "shared-readonly")).FullName); }
+                    catch { ShowNotice("无法打开共享目录", "请检查本机数据目录权限。", InfoBarSeverity.Error); }
+                }))));
 
         _aboutText = Text("", "MonoDataStyle");
         _aboutText.IsTextSelectionEnabled = true;
@@ -209,7 +227,7 @@ public sealed partial class MainWindow
         ValidateRelayUrl();
         _autostartHint!.Text = Autostart.IsStale
             ? "开机启动指向另一个位置的 winhand；重新打开这个开关即可修正。"
-            : Autostart.IsEnabled ? "登录后在后台启动并自动连接中转，不弹出窗口。" : "关闭时需要手动打开 winhand，Claude 才能连上这台电脑。";
+            : Autostart.IsEnabled ? "登录后在后台启动并自动连接中转，不弹出窗口。" : "关闭时需要手动打开 winhand，客户端才能连上这台电脑。";
         _autostartWarning!.Message = _autostartHint.Text;
         _autostartWarning.Visibility = Autostart.IsStale ? Visibility.Visible : Visibility.Collapsed;
         _autostartHint.Visibility = Autostart.IsStale ? Visibility.Collapsed : Visibility.Visible;

@@ -28,12 +28,12 @@ try {
   $dev = Start-Process -FilePath 'npx.cmd' -ArgumentList 'wrangler', 'dev', '--ip', '127.0.0.1', '--port', '8787' `
     -RedirectStandardOutput (Join-Path $logs 'wrangler.out') -RedirectStandardError (Join-Path $logs 'wrangler.err') -PassThru -WindowStyle Hidden
   Pop-Location
-  Wait-Until { (Invoke-WebRequest "$base/status.json" -UseBasicParsing).StatusCode -eq 200 } 120 'the local relay'
+  Wait-Until { (Invoke-WebRequest "$base/health" -UseBasicParsing).StatusCode -eq 200 } 120 'the local relay'
 
   $page = Invoke-WebRequest -Method Post -Uri "$base/pair" -Body @{ name = 'ci'; passphrase = $passphrase } -UseBasicParsing
   if ($page.Content -notmatch 'irm (http://127\.0\.0\.1:8787/i/[A-Za-z0-9_-]{22}) \| iex') { throw 'the home page shows no install command' }
   $command = $Matches[1]
-  Write-Host "install command: irm $command | iex"
+  Write-Host "Received a one-time install command for ci."
 
   $env:WINHAND_INSTALLER = (Get-ChildItem (Join-Path $root 'desktop\out') -Recurse -Filter 'winhand-*-Setup.exe' | Select-Object -First 1).FullName
   if (-not $env:WINHAND_INSTALLER) { throw 'no installer was built' }
@@ -50,12 +50,13 @@ try {
   $config = Get-Content (Join-Path $env:USERPROFILE '.winhand\config.toml') -Raw
   if ($config -notmatch 'url = [''"]ws://127\.0\.0\.1:8787/pc/ci/agent[''"]') { throw "config.toml has no relay address for ci" }
   # exactly the 43-character token: nothing in front of it (Windows PowerShell pipes put a BOM there)
-  if ($config -notmatch 'device_token = [''"][A-Za-z0-9_-]{43}[''"]') { throw 'config.toml has no clean device token' }
+  if ($config -notmatch 'device_token = [''"]([A-Za-z0-9_-]{43})[''"]') { throw 'config.toml has no clean device token' }
+  $statusHeaders = @{ Authorization = "Bearer $($Matches[1])" }
   if ((Invoke-WebRequest -Method Post -Uri $command -UseBasicParsing -SkipHttpErrorCheck).StatusCode -ne 410) { throw 'the install command worked twice' }
 
   $agent = Start-Process -FilePath $backend -ArgumentList 'connect' -PassThru -WindowStyle Hidden `
     -RedirectStandardOutput (Join-Path $logs 'agent.out') -RedirectStandardError (Join-Path $logs 'agent.err')
-  Wait-Until { (Invoke-RestMethod "$base/pc/ci/status.json").online } 60 'the installed winhand to connect'
+  Wait-Until { (Invoke-RestMethod "$base/pc/ci/status.json" -Headers $statusHeaders -MaximumRedirection 0).online } 60 'the installed winhand to connect'
   Write-Host 'PASS one-line install: paired, installed, autostart, config.toml, connected as /pc/ci'
 } catch {
   foreach ($f in 'wrangler.err', 'agent.err') { $p = Join-Path $logs $f; if (Test-Path $p) { Write-Host "--- $f"; Get-Content $p -Tail 40 } }

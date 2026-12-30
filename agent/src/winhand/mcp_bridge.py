@@ -935,6 +935,10 @@ class Services:
         return service if service is not None and service.entry.enabled else None
 
     async def endpoint(self, request: Request) -> Response:
+        from . import local_mcp
+
+        if self is local_mcp.active:
+            await local_mcp.refresh()  # a direct URL may be the first request after disabling the gateway
         name = request.path_params["name"]
         service = self.get(name)
         if service is None:

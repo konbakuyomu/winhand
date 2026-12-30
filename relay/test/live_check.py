@@ -77,7 +77,7 @@ async def main() -> None:
         try:
             status: dict = {}
             for _ in range(60):
-                status = (await http.get(f"{BASE}/pc/{NAME}/status.json")).json()
+                status = (await http.get(f"{BASE}/pc/{NAME}/status.json", headers={"Authorization": "Bearer " + pair["token"]})).json()
                 if status.get("online"):
                     break
                 await asyncio.sleep(1)

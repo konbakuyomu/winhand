@@ -72,7 +72,7 @@ Name: "en"; MessagesFile: "compiler:Default.isl"; InfoBeforeFile: "info-en.txt"
 [CustomMessages]
 zh.AutostartTask=登录 Windows 后自动启动（在通知区域运行，并自动连接中转）
 zh.StartupGroup=启动：
-zh.AppRunning=winhand 正在运行。安装程序需要先关闭它，Claude 与这台电脑的连接会暂时断开，装好后会重新连接。%n%n点击“确定”关闭 winhand 并继续。
+zh.AppRunning=WinHand 正在运行。安装程序需要先关闭它，客户端与这台电脑的连接会暂时断开。%n%n点击“确定”关闭 WinHand 并继续。
 zh.AppStillRunning=无法关闭正在运行的 winhand。请右键托盘图标选择“退出 winhand”，然后重试。
 zh.MigrationMemo=迁移：
 zh.MigrationDetail=先移除旧版 winhand（%1），配置、令牌和活动记录保留
@@ -81,7 +81,7 @@ zh.NeedsWritableDir=这个文件夹需要管理员权限才能写入。%n%nwinha
 zh.RemoveUserData=是否同时删除 winhand 的配置、日志和活动记录？%n%n%1%n%n其中包含中转地址和设备令牌。选择“否”则保留，重新安装后可以直接使用。
 en.AutostartTask=Start with Windows (runs in the notification area and connects to the relay)
 en.StartupGroup=Startup:
-en.AppRunning=winhand is running. Setup needs to close it; Claude's connection to this computer drops until the new version starts.%n%nClick OK to close winhand and continue.
+en.AppRunning=WinHand is running. Client connections will be interrupted while Setup closes it.%n%nClick OK to close WinHand and continue.
 en.AppStillRunning=winhand could not be closed. Right-click the tray icon, choose "Exit winhand" and try again.
 en.MigrationMemo=Migration:
 en.MigrationDetail=Remove the previous winhand install (%1); settings, token and activity are kept

@@ -33,7 +33,7 @@ async function sha256(value: string): Promise<ArrayBuffer> {
   return crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
 }
 
-async function sha256Hex(value: string): Promise<string> {
+export async function sha256Hex(value: string): Promise<string> {
   return [...new Uint8Array(await sha256(value))].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
